@@ -1,0 +1,69 @@
+# Operating systems and editors
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*.tmp
+*.bak
+*.orig
+*~
+.atom/
+.history/
+.idea/
+.vscode/
+*.iml
+*.ipr
+*.iws
+
+# Dart, Flutter, and Pub
+.dart_tool/
+.packages
+.pub-cache/
+.pub/
+.flutter-plugins
+.flutter-plugins-dependencies
+pubspec_overrides.yaml
+**/doc/api/
+**/Flutter/ephemeral/
+**/ios/Flutter/.last_build_id
+/build/
+/coverage/
+
+# Generated binaries and symbol maps
+*.apk
+*.aab
+*.apks
+app.*.symbols
+app.*.map.json
+
+# Android local state and signing secrets
+/android/.gradle/
+/android/.kotlin/
+/android/.cxx/
+/android/app/.cxx/
+/android/captures/
+/android/local.properties
+/android/key.properties
+**/*.jks
+**/*.keystore
+/android/app/debug/
+/android/app/profile/
+/android/app/release/
+
+# Logs, test artifacts, and local diagnostics
+*.class
+*.log
+*.pyc
+*.trace
+*.hprof
+/test-results/
+/integration_test/screenshots/
+/graphify-out/
+
+# Flutter migration scratch data
+.build/
+.buildlog/
+.svn/
+.swiftpm/
+migrate_working_dir/

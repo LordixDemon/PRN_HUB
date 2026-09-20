@@ -1,0 +1,17 @@
+# Gradle and Kotlin local state
+/.gradle/
+/.kotlin/
+/.cxx/
+/captures/
+/local.properties
+
+# Generated Flutter/Android files
+GeneratedPluginRegistrant.java
+gradle-wrapper.jar
+/gradlew
+/gradlew.bat
+
+# Never commit signing material
+key.properties
+**/*.keystore
+**/*.jks
