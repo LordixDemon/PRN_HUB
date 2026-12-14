@@ -1,3 +1,4 @@
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:prn_hub/src/data/models.dart';
@@ -368,6 +369,8 @@ void main() {
         find.byType(NativeVideoPlayer),
       );
       expect(player.interactionMode, VideoInteractionMode.shorts);
+      expect(player.posterUrl, isEmpty);
+      expect(find.byType(CachedNetworkImage), findsNothing);
       expect(find.byType(Slider), findsNothing);
       expect(find.byTooltip('Качество видео'), findsNothing);
       expect(

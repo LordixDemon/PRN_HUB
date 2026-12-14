@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
@@ -15,7 +14,6 @@ import '../controllers/paged_items_controller.dart';
 import '../navigation.dart';
 import '../widgets/common.dart';
 import '../widgets/native_video_player.dart';
-import '../widgets/native_video_player_utils.dart';
 import '../widgets/tv_focus.dart';
 import 'creator_screen.dart';
 import 'tag_screen.dart';
@@ -164,20 +162,9 @@ class _ShortsScreenState extends State<ShortsScreen>
     for (final candidate in [index, index + 1]) {
       if (candidate >= 0 && candidate < _videos.length) {
         unawaited(
-          _detailsFor(_videos[candidate]).then<void>((details) {
-            // Warm the vertical poster, so the next Short shows it the moment
-            // it is swiped into view, already framed like the video.
-            if (!mounted || details.posterUrl.isEmpty) return;
-            unawaited(
-              precacheImage(
-                CachedNetworkImageProvider(
-                  details.posterUrl,
-                  headers: VideoCard.imageHeaders,
-                ),
-                context,
-              ).catchError((Object _) {}),
-            );
-          }, onError: (Object _, StackTrace _) {}),
+          _detailsFor(
+            _videos[candidate],
+          ).then<void>((_) {}, onError: (Object _, StackTrace _) {}),
         );
       }
     }
@@ -288,6 +275,7 @@ class _ShortsScreenState extends State<ShortsScreen>
       );
     }
 
+    final tv = TvMode.of(context);
     return Material(
       color: Colors.black,
       child: Stack(
@@ -295,6 +283,7 @@ class _ShortsScreenState extends State<ShortsScreen>
           PageView.builder(
             controller: _pageController,
             scrollDirection: Axis.vertical,
+            physics: tv ? const NeverScrollableScrollPhysics() : null,
             itemCount: videos.length,
             onPageChanged: _onPageChanged,
             itemBuilder: (context, index) {
@@ -356,41 +345,6 @@ class _ShortsScreenState extends State<ShortsScreen>
               ),
             ),
         ],
-      ),
-    );
-  }
-}
-
-/// What a Short shows before it plays: the same vertical poster, in the
-/// same box, that the player will show until its first frame. The card
-/// thumbnail is a 320×180 letterboxed still, so contained it was a small
-/// band in the middle of the screen right before the video filled it.
-class _ShortPoster extends StatelessWidget {
-  const _ShortPoster({required this.video, required this.detail});
-
-  final VideoSummary video;
-  final VideoDetails? detail;
-
-  @override
-  Widget build(BuildContext context) {
-    final details = detail;
-    final aspect = details == null || details.streams.isEmpty
-        ? 9 / 16
-        : selectDefaultVideoStream(details.streams).aspectRatio;
-    final poster = details != null && details.posterUrl.isNotEmpty
-        ? details.posterUrl
-        : video.thumbnailUrl;
-    return Center(
-      child: AspectRatio(
-        aspectRatio: aspect > 0 ? aspect : 9 / 16,
-        // Cover crops a letterboxed thumbnail down to the picture itself.
-        child: CachedNetworkImage(
-          imageUrl: poster,
-          httpHeaders: VideoCard.imageHeaders,
-          fit: BoxFit.cover,
-          fadeInDuration: Duration.zero,
-          errorWidget: (_, _, _) => const SizedBox.shrink(),
-        ),
       ),
     );
   }
@@ -701,9 +655,12 @@ class _ShortPage extends StatelessWidget {
             if (active && detail != null && !unavailable)
               NativeVideoPlayer(
                 streams: detail.streams,
-                posterUrl: detail.posterUrl,
+                posterUrl: '',
                 headers: client.playerHeaders(refererUrl),
                 headersProvider: () => client.playerHeaders(refererUrl),
+                skipIntroDuration: detail.hasIntro
+                    ? shortsIntroSkipDuration
+                    : Duration.zero,
                 initialPosition: Duration(
                   seconds: library.positionFor(video.id),
                 ),
@@ -748,10 +705,7 @@ class _ShortPage extends StatelessWidget {
                   }
                   return KeyEventResult.ignored;
                 },
-                child: ColoredBox(
-                  color: Colors.black,
-                  child: _ShortPoster(video: video, detail: detail),
-                ),
+                child: const ColoredBox(color: Colors.black),
               ),
             if (active &&
                 detail == null &&

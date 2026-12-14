@@ -8,6 +8,7 @@ import 'package:prn_hub/src/core/native_platform.dart';
 import 'package:prn_hub/src/data/models.dart';
 import 'package:prn_hub/src/ui/widgets/native_video_player.dart';
 import 'package:video_player/video_player.dart';
+import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 
 import '../support/fake_client.dart';
 import '../support/fake_video_platform.dart';
@@ -35,61 +36,259 @@ void main() {
   });
 
   group('Presentation & Lifecycle', () {
-    testWidgets('the poster holds the video box until the first frame', (
-      tester,
-    ) async {
-      await pumpTestScreen(
-        tester,
-        NativeVideoPlayer(
-          streams: const [
-            VideoStream(
-              url: 'https://example.com/short.m3u8',
-              quality: '1080p',
-              height: 1920,
-              width: 1080,
-              format: 'hls',
-            ),
-          ],
-          posterUrl: 'https://example.com/poster.jpg',
-          headers: const {},
-          initialPosition: Duration.zero,
-          onPositionChanged: (_) {},
-          onFullscreenChanged: (_, _) {},
-          fill: true,
-          interactionMode: VideoInteractionMode.shorts,
-        ),
-        surfaceSize: const Size(411, 731),
-        wrapInScaffold: true,
-      );
-      await tester.pump(const Duration(milliseconds: 50));
+    testWidgets(
+      'Shorts omits preview poster and renders VideoPlayer unwrapped (platformView on TV, textureView on phone)',
+      (tester) async {
+        final gate = Completer<void>();
+        final gatedPlatform = FakeVideoPlayerPlatform.install(
+          initializationGate: gate,
+        );
+        await pumpTestScreen(
+          tester,
+          NativeVideoPlayer(
+            streams: const [
+              VideoStream(
+                url: 'https://example.com/short.m3u8',
+                quality: '1080p',
+                height: 1920,
+                width: 1080,
+                format: 'hls',
+              ),
+            ],
+            posterUrl: 'https://example.com/poster.jpg',
+            headers: const {},
+            initialPosition: Duration.zero,
+            onPositionChanged: (_) {},
+            onFullscreenChanged: (_, _) {},
+            fill: true,
+            interactionMode: VideoInteractionMode.shorts,
+          ),
+          television: true,
+          surfaceSize: const Size(960, 540),
+          wrapInScaffold: true,
+        );
+        await tester.pump();
 
-      AspectRatio boxOf(Finder child) => tester.widget<AspectRatio>(
-        find.ancestor(of: child, matching: find.byType(AspectRatio)).first,
-      );
-      final poster = find.byType(CachedNetworkImage);
-      final video = find.byType(VideoPlayer);
-      double videoOpacity() => tester
-          .widget<AnimatedOpacity>(
-            find.ancestor(of: video, matching: find.byType(AnimatedOpacity)),
-          )
-          .opacity;
+        // No poster preview while loading Shorts.
+        expect(find.byType(CachedNetworkImage), findsNothing);
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
 
-      // Playing, but no frame yet: the poster shows, framed like the video.
-      expect(platform.playing[platform.latestId], isTrue);
-      expect(poster, findsOneWidget);
-      expect(boxOf(poster).aspectRatio, boxOf(video).aspectRatio);
-      expect(videoOpacity(), 0);
+        gate.complete();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
 
-      // The first frame arrives: the video fades in over the poster.
-      platform.positions[platform.latestId] = const Duration(milliseconds: 40);
-      await tester.pump(const Duration(milliseconds: 600));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 200));
-      expect(videoOpacity(), 1);
-      expect(poster, findsNothing);
+        final video = find.byType(VideoPlayer);
+        expect(video, findsOneWidget);
+        expect(find.byType(CachedNetworkImage), findsNothing);
+        expect(
+          find.ancestor(of: video, matching: find.byType(AnimatedOpacity)),
+          findsNothing,
+        );
+        expect(
+          tester.widget<VideoPlayer>(video).controller.viewType,
+          VideoViewType.platformView,
+        );
+        expect(gatedPlatform.playing[gatedPlatform.latestId], isTrue);
+        expect(gatedPlatform.looping[gatedPlatform.latestId], isTrue);
 
-      await unmountApp(tester);
-    });
+        await unmountApp(tester);
+      },
+    );
+
+    testWidgets(
+      'standard video shows poster while loading and mounts VideoPlayer unwrapped once ready',
+      (tester) async {
+        final gate = Completer<void>();
+        FakeVideoPlayerPlatform.install(initializationGate: gate);
+        await pumpTestScreen(
+          tester,
+          NativeVideoPlayer(
+            streams: defaultTestStreams,
+            posterUrl: 'https://example.com/poster.jpg',
+            headers: const {},
+            initialPosition: Duration.zero,
+            onPositionChanged: (_) {},
+            onFullscreenChanged: (_, _) {},
+            fullscreen: true,
+          ),
+          surfaceSize: const Size(411, 731),
+          wrapInScaffold: true,
+        );
+        await tester.pump();
+
+        expect(find.byType(CachedNetworkImage), findsOneWidget);
+        expect(find.byType(VideoPlayer), findsNothing);
+
+        gate.complete();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        final video = find.byType(VideoPlayer);
+        expect(video, findsOneWidget);
+        expect(find.byType(CachedNetworkImage), findsNothing);
+        expect(
+          find.ancestor(of: video, matching: find.byType(AnimatedOpacity)),
+          findsNothing,
+        );
+        expect(
+          tester.widget<VideoPlayer>(video).controller.viewType,
+          VideoViewType.textureView,
+        );
+
+        await unmountApp(tester);
+      },
+    );
+
+    testWidgets(
+      'skipIntroDuration seeks past intro on start and loop without breaking resume or short clips',
+      (tester) async {
+        await pumpTestScreen(
+          tester,
+          NativeVideoPlayer(
+            streams: defaultTestStreams,
+            posterUrl: '',
+            headers: const {},
+            initialPosition: Duration.zero,
+            skipIntroDuration: shortsIntroSkipDuration,
+            onPositionChanged: (_) {},
+            onFullscreenChanged: (_, _) {},
+            fill: true,
+            interactionMode: VideoInteractionMode.shorts,
+          ),
+          wrapInScaffold: true,
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+
+        final id = platform.latestId;
+        expect(platform.positions[id], shortsIntroSkipDuration);
+        expect(platform.playing[id], isTrue);
+        expect(platform.looping[id], isNot(isTrue));
+
+        // When the Short finishes, it loops back past the intro (not to 0:00).
+        platform.events[id]!.add(
+          VideoEvent(eventType: VideoEventType.completed),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(platform.positions[id], shortsIntroSkipDuration);
+        expect(platform.playing[id], isTrue);
+        await unmountApp(tester);
+
+        // Saved resume position past intro is preserved.
+        await pumpTestScreen(
+          tester,
+          NativeVideoPlayer(
+            streams: defaultTestStreams,
+            posterUrl: '',
+            headers: const {},
+            initialPosition: const Duration(seconds: 42),
+            skipIntroDuration: shortsIntroSkipDuration,
+            onPositionChanged: (_) {},
+            onFullscreenChanged: (_, _) {},
+            fill: true,
+            interactionMode: VideoInteractionMode.shorts,
+          ),
+          wrapInScaffold: true,
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          platform.positions[platform.latestId],
+          const Duration(seconds: 42),
+        );
+        await unmountApp(tester);
+
+        // Very short clips do not skip past the video.
+        final shortClipPlatform = FakeVideoPlayerPlatform.install(
+          defaultDuration: const Duration(seconds: 5),
+        );
+        await pumpTestScreen(
+          tester,
+          NativeVideoPlayer(
+            streams: defaultTestStreams,
+            posterUrl: '',
+            headers: const {},
+            initialPosition: Duration.zero,
+            skipIntroDuration: shortsIntroSkipDuration,
+            onPositionChanged: (_) {},
+            onFullscreenChanged: (_, _) {},
+            fill: true,
+            interactionMode: VideoInteractionMode.shorts,
+          ),
+          wrapInScaffold: true,
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          shortClipPlatform.positions[shortClipPlatform.latestId],
+          Duration.zero,
+        );
+        await unmountApp(tester);
+      },
+    );
+
+    testWidgets(
+      'next player waits for outgoing controller disposal before creating a new decoder',
+      (tester) async {
+        final disposeGate = Completer<void>();
+        addTearDown(() {
+          if (!disposeGate.isCompleted) disposeGate.complete();
+        });
+        final gatedPlatform = FakeVideoPlayerPlatform.install(
+          disposeGate: disposeGate,
+        );
+
+        await pumpTestScreen(
+          tester,
+          NativeVideoPlayer(
+            key: const ValueKey('short-a'),
+            streams: defaultTestStreams,
+            posterUrl: '',
+            headers: const {},
+            initialPosition: Duration.zero,
+            onPositionChanged: (_) {},
+            onFullscreenChanged: (_, _) {},
+            fill: true,
+            interactionMode: VideoInteractionMode.shorts,
+          ),
+          television: true,
+          wrapInScaffold: true,
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(gatedPlatform.created, hasLength(1));
+
+        // Mount a replacement player while the first player's dispose is still pending.
+        await pumpTestScreen(
+          tester,
+          NativeVideoPlayer(
+            key: const ValueKey('short-b'),
+            streams: defaultTestStreams,
+            posterUrl: '',
+            headers: const {},
+            initialPosition: Duration.zero,
+            onPositionChanged: (_) {},
+            onFullscreenChanged: (_, _) {},
+            fill: true,
+            interactionMode: VideoInteractionMode.shorts,
+          ),
+          television: true,
+          wrapInScaffold: true,
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          gatedPlatform.created,
+          hasLength(1),
+          reason:
+              'Must not allocate second decoder until first finishes disposing',
+        );
+
+        disposeGate.complete();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(gatedPlatform.disposed, [1]);
+        expect(gatedPlatform.created, hasLength(2));
+
+        await unmountApp(tester);
+      },
+    );
 
     testWidgets(
       'covered player pauses and returns with the original playback intent',

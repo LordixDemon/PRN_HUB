@@ -404,6 +404,9 @@ class _VideoScreenState extends State<VideoScreen> {
             posterUrl: details.posterUrl,
             headers: widget.client.playerHeaders(refererUrl),
             headersProvider: () => widget.client.playerHeaders(refererUrl),
+            skipIntroDuration: details.hasIntro
+                ? shortsIntroSkipDuration
+                : Duration.zero,
             initialPosition: Duration(
               seconds: widget.library.positionFor(widget.summary.id),
             ),

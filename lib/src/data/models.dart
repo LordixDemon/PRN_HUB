@@ -287,6 +287,7 @@ class VideoDetails {
     this.categories = const [],
     this.performers = const [],
     this.performerProfiles = const [],
+    this.hasIntro = false,
   });
 
   final VideoSummary summary;
@@ -300,6 +301,7 @@ class VideoDetails {
   final List<String> categories;
   final List<String> performers;
   final List<CreatorSummary> performerProfiles;
+  final bool hasIntro;
 
   String get uploader => creator?.name ?? '';
 
@@ -315,6 +317,7 @@ class VideoDetails {
     List<String>? categories,
     List<String>? performers,
     List<CreatorSummary>? performerProfiles,
+    bool? hasIntro,
   }) {
     return VideoDetails(
       summary: summary ?? this.summary,
@@ -328,6 +331,7 @@ class VideoDetails {
       categories: categories ?? this.categories,
       performers: performers ?? this.performers,
       performerProfiles: performerProfiles ?? this.performerProfiles,
+      hasIntro: hasIntro ?? this.hasIntro,
     );
   }
 }

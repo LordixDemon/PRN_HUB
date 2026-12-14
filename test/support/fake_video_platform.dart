@@ -10,6 +10,7 @@ import 'package:video_player_platform_interface/video_player_platform_interface.
 class FakeVideoPlayerPlatform extends VideoPlayerPlatform {
   FakeVideoPlayerPlatform({
     this.initializationGate,
+    this.disposeGate,
     this.hangOnAttempts = const {},
     this.defaultDuration = const Duration(minutes: 2),
     this.defaultSize = const Size(1920, 1080),
@@ -19,6 +20,9 @@ class FakeVideoPlayerPlatform extends VideoPlayerPlatform {
   /// When non-null, [videoEventsFor] waits on this completer before delivering
   /// the initialized event (and subsequent events).
   Completer<void>? initializationGate;
+
+  /// When non-null, [dispose] waits on this completer before finishing.
+  Completer<void>? disposeGate;
 
   /// 1-based creation attempt numbers whose event stream stays open without
   /// emitting [VideoEventType.initialized], allowing timeout recovery tests.
@@ -47,6 +51,7 @@ class FakeVideoPlayerPlatform extends VideoPlayerPlatform {
   /// instance and returns it.
   static FakeVideoPlayerPlatform install({
     Completer<void>? initializationGate,
+    Completer<void>? disposeGate,
     Set<int> hangOnAttempts = const {},
     Duration defaultDuration = const Duration(minutes: 2),
     Size defaultSize = const Size(1920, 1080),
@@ -54,6 +59,7 @@ class FakeVideoPlayerPlatform extends VideoPlayerPlatform {
   }) {
     final platform = FakeVideoPlayerPlatform(
       initializationGate: initializationGate,
+      disposeGate: disposeGate,
       hangOnAttempts: hangOnAttempts,
       defaultDuration: defaultDuration,
       defaultSize: defaultSize,
@@ -109,6 +115,10 @@ class FakeVideoPlayerPlatform extends VideoPlayerPlatform {
 
   @override
   Future<void> dispose(int playerId) async {
+    final gate = disposeGate;
+    if (gate != null && !gate.isCompleted) {
+      await gate.future;
+    }
     disposed.add(playerId);
     unawaited(events.remove(playerId)?.close());
     playing[playerId] = false;

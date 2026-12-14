@@ -24,6 +24,10 @@ typedef FullscreenChanged = void Function(bool fullscreen, double aspectRatio);
 
 enum VideoInteractionMode { standard, shorts }
 
+/// Duration of the baked-in Pornhub Community intro bumper on `intro: true`
+/// videos/Shorts (~3.12–3.24 s logo + creator card across live samples).
+const Duration shortsIntroSkipDuration = Duration(milliseconds: 3300);
+
 class NativeVideoPlayer extends StatefulWidget {
   const NativeVideoPlayer({
     required this.streams,
@@ -34,6 +38,7 @@ class NativeVideoPlayer extends StatefulWidget {
     required this.onFullscreenChanged,
     this.headersProvider,
     this.initTimeout = const Duration(seconds: 15),
+    this.skipIntroDuration = Duration.zero,
     this.onRefreshStreams,
     this.onBrowseRelated,
     this.fullscreen = false,
@@ -58,6 +63,9 @@ class NativeVideoPlayer extends StatefulWidget {
   /// attempt so refreshed session cookies are sent immediately after recovery.
   final Map<String, String> Function()? headersProvider;
   final Duration initTimeout;
+
+  /// Optional baked-in intro duration to skip on initial start / restart.
+  final Duration skipIntroDuration;
   final Duration initialPosition;
   final ValueChanged<Duration> onPositionChanged;
   final FullscreenChanged onFullscreenChanged;
@@ -85,6 +93,53 @@ class NativeVideoPlayer extends StatefulWidget {
 
 class _NativeVideoPlayerState extends State<NativeVideoPlayer>
     with RouteAware, WidgetsBindingObserver {
+  /// Serializes native ExoPlayer/MediaCodec disposal across player instances so
+  /// switching Shorts or replacing a video finishes tearing down the previous
+  /// hardware decoder and surface before allocating the next one.
+  static Future<void>? _pendingDispose;
+  static Zone? _pendingDisposeZone;
+
+  static Future<void> _enqueueDispose(VideoPlayerController controller) {
+    final currentZone = Zone.current;
+    final previous = identical(_pendingDisposeZone, currentZone)
+        ? _pendingDispose
+        : null;
+    late final Future<void> next;
+    final run = previous == null
+        ? controller.dispose()
+        : previous.catchError((Object _) {}).then((_) => controller.dispose());
+    next = run.catchError((Object _) {}).whenComplete(() {
+      if (identical(_pendingDispose, next)) {
+        _pendingDispose = null;
+        _pendingDisposeZone = null;
+      }
+    });
+    _pendingDispose = next;
+    _pendingDisposeZone = currentZone;
+    return next;
+  }
+
+  static Future<void> _waitForPendingDispose() async {
+    if (!identical(_pendingDisposeZone, Zone.current)) {
+      _pendingDispose = null;
+      _pendingDisposeZone = null;
+      return;
+    }
+    final pending = _pendingDispose;
+    if (pending == null) return;
+    await pending
+        .timeout(
+          const Duration(seconds: 2),
+          onTimeout: () {
+            if (identical(_pendingDispose, pending)) {
+              _pendingDispose = null;
+              _pendingDisposeZone = null;
+            }
+          },
+        )
+        .catchError((Object _) {});
+  }
+
   VideoPlayerController? _controller;
   late VideoStream _selectedStream;
   Timer? _hideControlsTimer;
@@ -100,6 +155,7 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer>
   var _lastReportedSecond = -1;
   var _keepScreenOn = false;
   var _scrubbing = false;
+  var _restartingShort = false;
   String? _reportedPlaybackError;
   double? _pendingSeekValue;
   DateTime? _lastSurfaceTapAt;
@@ -401,6 +457,7 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer>
     previous?.removeListener(_onTick);
     _seekQueue?.dispose();
     _seekQueue = null;
+    _restartingShort = false;
     _resetSeekFeedback();
     setState(() {
       _controller = null;
@@ -409,8 +466,13 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer>
       _selectedStream = stream;
       _shortsPausedByUser = _isShorts && !_playWhenReady;
     });
-    // Stop exposing the old controller while its texture is being disposed.
-    if (previous != null) await previous.dispose();
+    // Finish releasing the previous controller (and any outgoing player from
+    // another Short/video route) before allocating a new hardware decoder.
+    // Yield one microtask first so BuildOwner.finalizeTree() runs dispose() on
+    // any outgoing widget replaced in the same frame before we check the gate.
+    if (previous != null) await _enqueueDispose(previous);
+    await Future<void>.microtask(() {});
+    await _waitForPendingDispose();
     if (!mounted || generation != _generation) return;
 
     final candidates = streamFallbackOrder(
@@ -440,14 +502,16 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer>
         final controller = VideoPlayerController.networkUrl(
           Uri.parse(candidate.url),
           httpHeaders: requestHeaders,
-          // BRAVIA's HLS decoder can stall after seeking into a Flutter texture.
-          // A native SurfaceView keeps seek/paused-frame rendering working on TV.
-          viewType: _tv && !_isShorts
+          // On Android TV (notably 32-bit MediaTek BRAVIA), textureView forces
+          // per-frame GPU detiling + EGLImage blitting (stuttering 1080p
+          // 30/60fps Shorts and stalling HLS seeks). Native SurfaceView keeps
+          // both standard TV videos and TV Shorts on the hardware video plane.
+          viewType: _tv
               ? VideoViewType.platformView
               : VideoViewType.textureView,
           videoPlayerOptions: VideoPlayerOptions(
             preventsDisplaySleepDuringVideoPlayback: true,
-            backBufferDurationMs: 30000,
+            backBufferDurationMs: _isShorts ? 0 : 30000,
           ),
         );
         failedController = controller;
@@ -458,23 +522,28 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer>
             : widget.initTimeout;
         await controller.initialize().timeout(attemptTimeout);
         if (!mounted || generation != _generation) {
-          await controller.dispose();
+          await _enqueueDispose(controller);
           return;
         }
+        final duration = controller.value.duration;
+        final startOffset = _effectiveStartPosition(duration);
         final safePosition =
-            initial &&
-                position >=
-                    controller.value.duration - const Duration(seconds: 8)
-            ? Duration.zero
-            : position > controller.value.duration
-            ? controller.value.duration
+            initial && position >= duration - const Duration(seconds: 8)
+            ? startOffset
+            : position > duration
+            ? duration
+            : position < startOffset
+            ? startOffset
             : position;
         if (safePosition > Duration.zero) {
           await controller.seekTo(safePosition);
         }
+        if (_isShorts && startOffset == Duration.zero) {
+          await controller.setLooping(true);
+        }
         await controller.setPlaybackSpeed(_speed);
         if (!mounted || generation != _generation) {
-          await controller.dispose();
+          await _enqueueDispose(controller);
           return;
         }
         _seekQueue = PlaybackSeekQueue(
@@ -539,7 +608,7 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer>
       } catch (error) {
         stopwatch.stop();
         if (!mounted || generation != _generation) {
-          await failedController?.dispose();
+          if (failedController != null) await _enqueueDispose(failedController);
           return;
         }
         if (failedController == _controller) {
@@ -555,7 +624,7 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer>
           'ms=${stopwatch.elapsedMilliseconds} '
           'error=${sanitizePlayerError(error)}',
         );
-        await failedController?.dispose();
+        if (failedController != null) await _enqueueDispose(failedController);
       }
     }
 
@@ -638,6 +707,15 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer>
     if (!value.isInitialized) return;
     _resumePosition = value.position;
     _setKeepScreenOn(value.isPlaying && _canPlay);
+    if (_isShorts &&
+        value.isCompleted &&
+        _playWhenReady &&
+        _canPlay &&
+        !_restartingShort) {
+      final startOffset = _effectiveStartPosition(value.duration);
+      _restartingShort = true;
+      unawaited(_restartShortAt(controller, startOffset));
+    }
     final pendingSeekValue = _pendingSeekValue;
     if (pendingSeekValue != null &&
         _seekQueue?.hasPending != true &&
@@ -749,7 +827,18 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer>
     }
     try {
       _playWhenReady = true;
-      if (_canPlay) await controller.play();
+      if (_canPlay) {
+        final value = controller.value;
+        if (value.isCompleted ||
+            (value.duration > Duration.zero &&
+                value.position >= value.duration)) {
+          final startOffset = _effectiveStartPosition(value.duration);
+          if (startOffset > Duration.zero) {
+            await controller.seekTo(startOffset);
+          }
+        }
+        await controller.play();
+      }
     } catch (error) {
       _recordPlayer('PLAYER shorts_play_error ${sanitizePlayerError(error)}');
       if (mounted && controller == _controller && wasPausedByUser) {
@@ -912,7 +1001,7 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer>
       } else if (_resumePosition > Duration.zero) {
         widget.onPositionChanged(_resumePosition);
       }
-      unawaited(controller.dispose());
+      unawaited(_enqueueDispose(controller));
     } else if (_resumePosition > Duration.zero) {
       widget.onPositionChanged(_resumePosition);
     }
@@ -940,10 +1029,26 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer>
           child: Stack(
             fit: StackFit.expand,
             children: [
-              // The poster takes exactly the box the video will play in, so
-              // the picture keeps its framing when playback starts; it used
-              // to cover the whole surface and then jump to the video's size.
-              if (widget.posterUrl.isNotEmpty && !_videoRevealed)
+              // Always paint the initialized VideoPlayer directly (never wrap
+              // in opacity: 0, which skips painting TextureLayer/SurfaceView
+              // and can stall frames so audio plays with no video).
+              if (_controller != null && _controller!.value.isInitialized)
+                ValueListenableBuilder<VideoPlayerValue>(
+                  valueListenable: _controller!,
+                  builder: (context, value, child) {
+                    final ratio =
+                        value.aspectRatio.isFinite && value.aspectRatio > 0
+                        ? value.aspectRatio
+                        : _selectedStream.aspectRatio > 0
+                        ? _selectedStream.aspectRatio
+                        : 16 / 9;
+                    return Center(
+                      child: AspectRatio(aspectRatio: ratio, child: child),
+                    );
+                  },
+                  child: VideoPlayer(_controller!, key: ValueKey(_controller)),
+                )
+              else if (widget.posterUrl.isNotEmpty && !_isShorts)
                 Center(
                   child: AspectRatio(
                     aspectRatio: mediaAspectRatio,
@@ -953,26 +1058,6 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer>
                       fit: BoxFit.cover,
                       fadeInDuration: Duration.zero,
                       errorWidget: (_, _, _) => const SizedBox.shrink(),
-                    ),
-                  ),
-                ),
-              if (_controller != null && _controller!.value.isInitialized)
-                ValueListenableBuilder<VideoPlayerValue>(
-                  valueListenable: _controller!,
-                  builder: (context, value, child) {
-                    _revealWhenFirstFrame(value);
-                    return AnimatedOpacity(
-                      opacity: _videoRevealed ? 1 : 0,
-                      duration: const Duration(milliseconds: 150),
-                      child: child,
-                    );
-                  },
-                  child: Center(
-                    child: AspectRatio(
-                      aspectRatio: _controller!.value.aspectRatio == 0
-                          ? 16 / 9
-                          : _controller!.value.aspectRatio,
-                      child: VideoPlayer(_controller!),
                     ),
                   ),
                 ),
@@ -1043,26 +1128,41 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer>
     );
   }
 
-  /// The controller whose first frame is on screen. Until then the poster
-  /// stays visible underneath; a texture that has not decoded a frame yet
-  /// is black, which flashed between the preview and the video.
-  VideoPlayerController? _revealedController;
-  bool get _videoRevealed =>
-      _controller != null && identical(_revealedController, _controller);
+  Duration _effectiveStartPosition(Duration duration) {
+    final skip = widget.skipIntroDuration;
+    if (skip <= Duration.zero) return Duration.zero;
+    if (duration <= skip + const Duration(seconds: 3)) return Duration.zero;
+    return skip;
+  }
 
-  void _revealWhenFirstFrame(VideoPlayerValue value) {
-    if (_videoRevealed) return;
-    final hasFrame =
-        value.isInitialized &&
-        !value.isBuffering &&
-        (value.position > Duration.zero || (!value.isPlaying && !_loading));
-    if (!hasFrame) return;
-    final controller = _controller;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && identical(controller, _controller) && !_videoRevealed) {
-        setState(() => _revealedController = controller);
+  Future<void> _restartShortAt(
+    VideoPlayerController controller,
+    Duration target,
+  ) async {
+    try {
+      // Let video_player's completion handler finish its internal pause/seek first.
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      if (!mounted ||
+          !identical(controller, _controller) ||
+          !_playWhenReady ||
+          !_canPlay) {
+        return;
       }
-    });
+      await controller.seekTo(target);
+      if (!mounted ||
+          !identical(controller, _controller) ||
+          !_playWhenReady ||
+          !_canPlay) {
+        return;
+      }
+      await controller.play();
+    } catch (error) {
+      _recordPlayer('PLAYER shorts_loop_error ${sanitizePlayerError(error)}');
+    } finally {
+      if (identical(controller, _controller)) {
+        _restartingShort = false;
+      }
+    }
   }
 
   double get _mediaAspectRatio {

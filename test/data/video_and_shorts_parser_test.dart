@@ -748,6 +748,16 @@ void main() {
       expect(details.streams.last.url, contains('em-h.phncdn.com'));
       expect(details.summary.pageUrl, contains('/shorties/shortie-fixture'));
       expect(details.posterUrl, 'https://cdn.example/shortie-poster.jpg');
+      expect(details.hasIntro, isTrue);
+
+      final withoutIntro = client.parseShortDetails(
+        short,
+        _shortieDetailsFixture.replaceFirst(
+          '"intro": true,',
+          '"intro": false,',
+        ),
+      );
+      expect(withoutIntro.hasIntro, isFalse);
     });
 
     test(
@@ -1122,6 +1132,7 @@ const _shortieDetailsFixture = r'''
       "shortieUrl": "https://rt.pornhub.com/shorties/shortie-fixture",
       "linkUrl": "/view_video.php?viewkey=shortie-fixture",
       "imageUrl": "https://cdn.example/shortie-poster.jpg",
+      "intro": true,
       "mediaDefinitions": [
         {
           "format": "hls",

@@ -144,6 +144,7 @@ abstract final class ShortsPageParser {
       creator: resolvedCreator,
       tags: tags,
       categories: categories,
+      hasIntro: payload['intro'] == true || payload['intro'] == 1,
     );
   }
 

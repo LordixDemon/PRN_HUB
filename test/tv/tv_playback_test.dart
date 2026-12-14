@@ -461,8 +461,21 @@ void main() {
       await sendRemoteKey(tester, LogicalKeyboardKey.arrowDown);
       await sendRemoteKey(tester, LogicalKeyboardKey.arrowDown);
       await sendRemoteKey(tester, LogicalKeyboardKey.select);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
       expect(find.byType(ShortsScreen), findsOneWidget);
       expect(FocusManager.instance.primaryFocus?.debugLabel, 'Video surface');
+      expect(
+        tester.widget<PageView>(find.byType(PageView)).physics,
+        isA<NeverScrollableScrollPhysics>(),
+      );
+      expect(
+        tester
+            .widget<VideoPlayer>(find.byType(VideoPlayer))
+            .controller
+            .viewType,
+        VideoViewType.platformView,
+      );
 
       await sendRemoteKey(tester, LogicalKeyboardKey.arrowRight);
       expect(find.text('Действия с Shorts'), findsOneWidget);
