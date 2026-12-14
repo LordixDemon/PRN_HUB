@@ -1,11 +1,199 @@
-part of '../pornhub_client.dart';
+import 'dart:convert';
 
-abstract final class _ShortsPageParser {
+import 'package:html/dom.dart' as html_dom;
+import 'package:html/parser.dart' as html_parser;
+
+import '../../core/site_profile.dart';
+import '../models.dart';
+import '../pornhub_exception.dart';
+import 'html_parsing_utils.dart';
+import 'media_definition_parser.dart';
+
+final _quotedKeyPattern = RegExp(
+  r'''["']([A-Za-z_][A-Za-z0-9_]{1,60})["']\s*:''',
+);
+final _bareKeyPattern = RegExp(
+  r'''(?:^|[,{\s])([A-Za-z_][A-Za-z0-9_]{1,60})\s*:''',
+);
+final _inlineRoutePattern = RegExp(
+  r'''["'](/[^"'\\]*(?:short|feed)[^"'\\]*)["']''',
+  caseSensitive: false,
+);
+final _jsonParseDoublePattern = RegExp(
+  r'JSON\.parse\(\s*"((?:\\.|[^"\\])*)"\s*\)',
+  dotAll: true,
+);
+final _jsonParseSinglePattern = RegExp(
+  r"JSON\.parse\(\s*'((?:\\.|[^'\\])*)'\s*\)",
+  dotAll: true,
+);
+final _profileUrlKeyPattern = RegExp(r"""["']?profileUrl["']?\s*:""");
+final _isoDurationPattern = RegExp(r'^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$');
+final _jsVerifiedPattern = RegExp(
+  r'''(?:^|[{,\s])["']?verified["']?\s*:\s*true\b''',
+);
+
+class ParsedShortsFeed {
+  const ParsedShortsFeed({required this.videos, required this.embeddedDetails});
+
+  final List<VideoSummary> videos;
+  final Map<String, VideoDetails> embeddedDetails;
+}
+
+abstract final class ShortsPageParser {
+  static VideoDetails parseDetails(VideoSummary summary, String source) {
+    final payload = _shortiePayloadFor(summary.id, source);
+    if (payload == null) {
+      throw const PornhubClientException(
+        'Не удалось прочитать поток этого Shorts.',
+      );
+    }
+    final details = _detailsFromPayload(summary, payload);
+    if (details == null) {
+      throw const PornhubClientException(
+        'Не удалось получить поток этого Shorts.',
+      );
+    }
+    return details;
+  }
+
+  static VideoDetails? _detailsFromPayload(
+    VideoSummary summary,
+    Map<String, dynamic> payload,
+  ) {
+    final parsedMedia = MediaDefinitionParser.parse(
+      payload['mediaDefinitions'],
+    );
+    if (parsedMedia.streams.isEmpty && parsedMedia.remoteUrls.isEmpty) {
+      return null;
+    }
+
+    final posterUrl = firstText([
+      _jsonImageValue(payload['imageUrl']),
+      _jsonImageValue(payload['image_url']),
+      summary.thumbnailUrl,
+    ]);
+    final creator =
+        _jsonCreator(
+          payload['author'] ??
+              payload['uploader'] ??
+              payload['user'] ??
+              payload['creator'],
+        ) ??
+        _flatCreator(payload);
+    final creatorName = firstText([
+      creator?.name,
+      payload['username'],
+      payload['userName'],
+      payload['uploaderName'],
+      summary.creator?.name,
+    ]);
+    final creatorUrl = absoluteSiteUrl(
+      firstText([
+        creator?.pageUrl,
+        payload['userUrl'],
+        payload['uploaderUrl'],
+        summary.creator?.pageUrl,
+      ]),
+    );
+    final resolvedCreator = creatorName.isEmpty
+        ? summary.creator
+        : CreatorSummary(
+            name: creatorName,
+            pageUrl: creatorUrl,
+            avatarUrl: absoluteSiteUrl(
+              firstText([
+                creator?.avatarUrl,
+                _jsonImageValue(payload['avatar']),
+                summary.creator?.avatarUrl,
+              ]),
+            ),
+            kind: creatorKind(creatorUrl),
+            verified: creator?.verified ?? summary.creator?.verified ?? false,
+          );
+    final pageUrl = absoluteSiteUrl(
+      firstText([payload['shortieUrl'], payload['linkUrl'], summary.pageUrl]),
+    );
+    final tags = _jsonNames(payload['tags'], const [
+      'tag_name',
+      'name',
+      'title',
+    ]);
+    final categories = _jsonNames(payload['categories'], const [
+      'category',
+      'name',
+      'title',
+    ]);
+
+    return VideoDetails(
+      summary: summary.copyWith(
+        pageUrl: pageUrl.isEmpty ? summary.pageUrl : pageUrl,
+        title: decodeHtmlText(
+          firstText([payload['videoTitle'], payload['title'], summary.title]),
+        ),
+        tags: summary.tags.isNotEmpty ? summary.tags : tags,
+        categories: summary.categories.isNotEmpty
+            ? summary.categories
+            : categories,
+        creator: resolvedCreator,
+      ),
+      streams: parsedMedia.streams,
+      remoteMediaUrls: parsedMedia.remoteUrls,
+      posterUrl: posterUrl,
+      description: '',
+      creator: resolvedCreator,
+      tags: tags,
+      categories: categories,
+    );
+  }
+
+  static Map<String, dynamic>? _shortiePayloadFor(
+    String videoId,
+    String source,
+  ) {
+    if (videoId.isEmpty) return null;
+    final needle = '"$videoId"';
+    var searchFrom = 0;
+    while (searchFrom < source.length) {
+      final idIndex = source.indexOf(needle, searchFrom);
+      if (idIndex < 0) break;
+      searchFrom = idIndex + needle.length;
+
+      final objectStart = enclosingObjectStart(source, idIndex);
+      if (objectStart < 0) continue;
+      final objectJson = extractBalancedObject(source, objectStart);
+      if (objectJson == null || !objectJson.contains('mediaDefinitions')) {
+        continue;
+      }
+      final decoded = tryDecodeJson(objectJson);
+      if (decoded is! Map) continue;
+      final map = <String, dynamic>{
+        for (final entry in decoded.entries) '${entry.key}': entry.value,
+      };
+      final id = firstText([
+        map['vkey'],
+        map['video_id'],
+        map['videoId'],
+        map['viewkey'],
+      ]);
+      if (id != videoId) continue;
+      if (map['mediaDefinitions'] is List) return map;
+    }
+    return null;
+  }
+
   static List<VideoSummary> parse(
     String source, {
     required List<VideoSummary> cardVideos,
+  }) => parseFeed(source, cardVideos: cardVideos).videos;
+
+  static ParsedShortsFeed parseFeed(
+    String source, {
+    required List<VideoSummary> cardVideos,
   }) {
-    if (cardVideos.isNotEmpty) return cardVideos;
+    if (cardVideos.isNotEmpty) {
+      return ParsedShortsFeed(videos: cardVideos, embeddedDetails: const {});
+    }
 
     final document = html_parser.parse(source);
     final videos = <VideoSummary>[];
@@ -13,7 +201,7 @@ abstract final class _ShortsPageParser {
     for (final link in document.querySelectorAll(
       'a[href*="view_video.php?viewkey="]',
     )) {
-      final pageUrl = _absoluteSiteUrl(link.attributes['href'] ?? '');
+      final pageUrl = absoluteSiteUrl(link.attributes['href'] ?? '');
       final uri = Uri.tryParse(pageUrl);
       final id = uri?.queryParameters['viewkey']?.trim() ?? '';
       if (id.isEmpty || !knownIds.add(id)) continue;
@@ -25,8 +213,8 @@ abstract final class _ShortsPageParser {
         if (image != null) break;
         container = container.parent;
       }
-      final thumbnailUrl = _imageUrl(image);
-      final title = _firstText([
+      final thumbnailUrl = imageUrl(image);
+      final title = firstText([
         link.attributes['title'],
         link.text,
         image?.attributes['alt'],
@@ -43,11 +231,13 @@ abstract final class _ShortsPageParser {
           title: title,
           pageUrl: pageUrl,
           thumbnailUrl: thumbnailUrl,
-          duration: _firstText([
-            durationNode?.text,
-            durationNode?.attributes['data-duration'],
-          ]),
-          views: _parseCompactNumber(
+          duration: clockText(
+            firstText([
+              durationNode?.text,
+              durationNode?.attributes['data-duration'],
+            ]),
+          ),
+          views: parseCompactNumber(
             container?.querySelector('.views, .videoViews')?.text ?? '',
           ),
           rating: 0,
@@ -60,7 +250,9 @@ abstract final class _ShortsPageParser {
         ),
       );
     }
-    if (videos.isNotEmpty) return videos;
+    if (videos.isNotEmpty) {
+      return ParsedShortsFeed(videos: videos, embeddedDetails: const {});
+    }
     return _parseEmbeddedVideos(document);
   }
 
@@ -84,14 +276,10 @@ abstract final class _ShortsPageParser {
       final start = (fallbackMarker - 6000).clamp(0, text.length);
       final end = (fallbackMarker + 6000).clamp(0, text.length);
       final window = text.substring(start, end);
-      for (final match in RegExp(
-        r'''["']([A-Za-z_][A-Za-z0-9_]{1,60})["']\s*:''',
-      ).allMatches(window)) {
+      for (final match in _quotedKeyPattern.allMatches(window)) {
         markerKeys.add(match.group(1)!);
       }
-      for (final match in RegExp(
-        r'''(?:^|[,{\s])([A-Za-z_][A-Za-z0-9_]{1,60})\s*:''',
-      ).allMatches(window)) {
+      for (final match in _bareKeyPattern.allMatches(window)) {
         markerKeys.add(match.group(1)!);
       }
     }
@@ -104,17 +292,13 @@ abstract final class _ShortsPageParser {
         .toSet()
         .take(5)
         .join(',');
-    final inlineRoutes =
-        RegExp(
-              r'''["'](/[^"'\\]*(?:short|feed)[^"'\\]*)["']''',
-              caseSensitive: false,
-            )
-            .allMatches(source)
-            .map((match) => Uri.tryParse(match.group(1) ?? '')?.path ?? '')
-            .where((path) => path.isNotEmpty && path.length <= 180)
-            .toSet()
-            .take(10)
-            .join(',');
+    final inlineRoutes = _inlineRoutePattern
+        .allMatches(source)
+        .map((match) => Uri.tryParse(match.group(1) ?? '')?.path ?? '')
+        .where((path) => path.isNotEmpty && path.length <= 180)
+        .toSet()
+        .take(10)
+        .join(',');
     final iframeRoutes = document
         .querySelectorAll('iframe[src]')
         .map((iframe) => Uri.tryParse(iframe.attributes['src'] ?? ''))
@@ -139,7 +323,7 @@ abstract final class _ShortsPageParser {
         'inline_routes=${inlineRoutes.isEmpty ? '-' : inlineRoutes}';
   }
 
-  static List<VideoSummary> _parseEmbeddedVideos(html_dom.Document document) {
+  static ParsedShortsFeed _parseEmbeddedVideos(html_dom.Document document) {
     final roots = <Object?>[];
     final scriptSources = <String>[];
     for (final script in document.querySelectorAll('script')) {
@@ -152,26 +336,26 @@ abstract final class _ShortsPageParser {
           script.id == '__NEXT_DATA__' ||
           script.id.toLowerCase().contains('initial');
       if (isJsonContainer || text.startsWith('{') || text.startsWith('[')) {
-        final decoded = _tryDecodeJson(text);
+        final decoded = tryDecodeJson(text);
         if (decoded != null) roots.add(decoded);
       }
       if (!isJsonContainer && text.contains('video')) {
         final objectStart = text.indexOf('{');
         final objectEnd = text.lastIndexOf('}');
         if (objectStart >= 0 && objectEnd > objectStart) {
-          final decoded = _tryDecodeJson(
+          final decoded = tryDecodeJson(
             text.substring(objectStart, objectEnd + 1),
           );
           if (decoded != null) roots.add(decoded);
         }
       }
-      for (final pattern in const [
-        r'JSON\.parse\(\s*"((?:\\.|[^"\\])*)"\s*\)',
-        r"JSON\.parse\(\s*'((?:\\.|[^'\\])*)'\s*\)",
+      for (final pattern in [
+        _jsonParseDoublePattern,
+        _jsonParseSinglePattern,
       ]) {
-        for (final match in RegExp(pattern, dotAll: true).allMatches(text)) {
+        for (final match in pattern.allMatches(text)) {
           final decodedLiteral = _decodeJsLiteral(match.group(1) ?? '');
-          final decoded = _tryDecodeJson(decodedLiteral);
+          final decoded = tryDecodeJson(decodedLiteral);
           if (decoded != null) roots.add(decoded);
         }
       }
@@ -179,31 +363,44 @@ abstract final class _ShortsPageParser {
 
     final videos = <VideoSummary>[];
     final knownIds = <String>{};
+    final embeddedDetails = <String, VideoDetails>{};
     for (final root in roots) {
-      _collectEmbeddedVideos(root, videos, knownIds);
+      _collectEmbeddedVideos(root, videos, knownIds, embeddedDetails);
     }
     for (final source in scriptSources) {
-      if (!source.contains('video_id') && !source.contains('viewkey')) continue;
+      if (!source.contains('video_id') &&
+          !source.contains('viewkey') &&
+          !source.contains('vkey')) {
+        continue;
+      }
       for (final candidate in _javascriptObjectCandidates(source)) {
-        final video = _embeddedVideoFromJsText(candidate);
-        if (video != null && knownIds.add(video.id)) videos.add(video);
+        VideoSummary? video;
+        Map<String, dynamic>? decodedMap;
+        final decoded = tryDecodeJson(candidate);
+        if (decoded is Map) {
+          decodedMap = <String, dynamic>{
+            for (final entry in decoded.entries) '${entry.key}': entry.value,
+          };
+          video = _embeddedVideoFromMap(decodedMap);
+        }
+        video ??= _embeddedVideoFromJsText(candidate);
+        if (video != null && knownIds.add(video.id)) {
+          videos.add(video);
+          if (decodedMap != null && decodedMap['mediaDefinitions'] is List) {
+            final details = _detailsFromPayload(video, decodedMap);
+            if (details != null) embeddedDetails[video.id] = details;
+          }
+        }
       }
     }
-    return videos;
-  }
-
-  static Object? _tryDecodeJson(String source) {
-    try {
-      return jsonDecode(source);
-    } on FormatException {
-      return null;
-    }
+    return ParsedShortsFeed(videos: videos, embeddedDetails: embeddedDetails);
   }
 
   static void _collectEmbeddedVideos(
     Object? node,
     List<VideoSummary> videos,
-    Set<String> knownIds, [
+    Set<String> knownIds,
+    Map<String, VideoDetails> embeddedDetails, [
     int depth = 0,
   ]) {
     if (node == null || depth > 24) return;
@@ -212,34 +409,71 @@ abstract final class _ShortsPageParser {
         for (final entry in node.entries) '${entry.key}': entry.value,
       };
       final video = _embeddedVideoFromMap(map);
-      if (video != null && knownIds.add(video.id)) videos.add(video);
+      if (video != null && knownIds.add(video.id)) {
+        videos.add(video);
+        if (map['mediaDefinitions'] is List) {
+          final details = _detailsFromPayload(video, map);
+          if (details != null) embeddedDetails[video.id] = details;
+        }
+      }
       for (final value in map.values) {
         if (value is Map || value is List) {
-          _collectEmbeddedVideos(value, videos, knownIds, depth + 1);
+          _collectEmbeddedVideos(
+            value,
+            videos,
+            knownIds,
+            embeddedDetails,
+            depth + 1,
+          );
         }
       }
     } else if (node is List) {
       for (final value in node) {
-        _collectEmbeddedVideos(value, videos, knownIds, depth + 1);
+        _collectEmbeddedVideos(
+          value,
+          videos,
+          knownIds,
+          embeddedDetails,
+          depth + 1,
+        );
       }
     }
   }
 
+  static (double rating, int ratingCount) _ratingFromMap(
+    Map<String, dynamic> map,
+  ) {
+    final rawRating = parseDecimal(map['rating'] ?? map['ratingPercentage']);
+    final explicitCount = parseInt(map['ratings'] ?? map['ratingCount']) ?? 0;
+    if (rawRating > 0) {
+      return (rawRating <= 1 ? rawRating * 100 : rawRating, explicitCount);
+    }
+    final likes = parseInt(map['likeNumber'] ?? map['likes']) ?? 0;
+    final dislikes = parseInt(map['dislikeNumber'] ?? map['dislikes']) ?? 0;
+    final total = likes + dislikes;
+    if (total > 0) {
+      return ((likes * 100) / total, total);
+    }
+    return (0, explicitCount);
+  }
+
   static VideoSummary? _embeddedVideoFromMap(Map<String, dynamic> map) {
-    var pageUrl = _absoluteSiteUrl(
-      _firstText([
+    var pageUrl = absoluteSiteUrl(
+      firstText([
+        map['shortieUrl'],
         map['pageUrl'],
         map['page_url'],
         map['videoPageUrl'],
+        map['linkUrl'],
         map['link'],
         map['url'],
       ]),
     );
-    var id = _firstText([
+    var id = firstText([
+      map['vkey'],
       map['video_id'],
       map['videoId'],
       map['videoID'],
-      map['vkey'],
       map['videoKey'],
       map['viewkey'],
     ]);
@@ -249,20 +483,24 @@ abstract final class _ShortsPageParser {
     final hasVideoSignal =
         id.isNotEmpty ||
         pageUrl.contains('view_video.php') ||
-        pageUrl.contains('viewkey=');
+        pageUrl.contains('viewkey=') ||
+        pageUrl.contains('/shorties/');
     if (!hasVideoSignal || id.isEmpty) return null;
-    if (pageUrl.isEmpty || !pageUrl.contains('viewkey=')) {
+    if (pageUrl.isEmpty ||
+        (!pageUrl.contains('viewkey=') && !pageUrl.contains('/shorties/'))) {
       pageUrl = Uri.https(SiteProfile.host, '/view_video.php', {
         'viewkey': id,
       }).toString();
     }
 
-    final title = _firstText([
-      map['title'],
-      map['name'],
-      map['videoTitle'],
-      map['video_title'],
-    ]);
+    final title = decodeHtmlText(
+      firstText([
+        map['title'],
+        map['videoTitle'],
+        map['video_title'],
+        map['name'],
+      ]),
+    );
     final thumbnailUrl = _jsonImageValue(
       map['thumbnailUrl'] ??
           map['thumbnail_url'] ??
@@ -270,26 +508,38 @@ abstract final class _ShortsPageParser {
           map['default_thumb'] ??
           map['thumb'] ??
           map['poster'] ??
+          map['imageUrl'] ??
+          map['image_url'] ??
           map['image'],
     );
     if (title.isEmpty || thumbnailUrl.isEmpty) return null;
 
-    final creator = _jsonCreator(
-      map['author'] ?? map['uploader'] ?? map['user'] ?? map['creator'],
-    );
-    final rawRating = _decimalValue(map['rating'] ?? map['ratingPercentage']);
+    final creator =
+        _jsonCreator(
+          map['author'] ?? map['uploader'] ?? map['user'] ?? map['creator'],
+        ) ??
+        _flatCreator(map);
+    final (rating, ratingCount) = _ratingFromMap(map);
+    final tracking = map['trackingTimeWatched'];
+    final trackingDuration = tracking is Map
+        ? tracking['video_duration']
+        : null;
     return VideoSummary(
       id: id,
       title: title,
       pageUrl: pageUrl,
       thumbnailUrl: thumbnailUrl,
       duration: _durationValue(
-        map['duration'] ?? map['videoDuration'] ?? map['length'],
+        map['duration'] ??
+            map['videoDuration'] ??
+            map['video_duration'] ??
+            map['length'] ??
+            trackingDuration,
       ),
-      views: _number(map['views'] ?? map['viewCount']) ?? 0,
-      rating: rawRating > 0 && rawRating <= 1 ? rawRating * 100 : rawRating,
-      ratingCount: _number(map['ratings'] ?? map['ratingCount']) ?? 0,
-      publishDate: _firstText([
+      views: parseInt(map['views'] ?? map['viewCount']) ?? 0,
+      rating: rating,
+      ratingCount: ratingCount,
+      publishDate: firstText([
         map['publish_date'],
         map['publishDate'],
         map['uploadDate'],
@@ -305,7 +555,7 @@ abstract final class _ShortsPageParser {
         'name',
         'title',
       ]),
-      previewUrl: _nullableText(
+      previewUrl: nullableText(
         map['previewUrl'] ?? map['preview_url'] ?? map['segment'],
       ),
       creator: creator,
@@ -313,7 +563,7 @@ abstract final class _ShortsPageParser {
   }
 
   static String _jsonImageValue(Object? value) {
-    if (value is String) return _absoluteSiteUrl(value);
+    if (value is String) return absoluteSiteUrl(value);
     if (value is List) {
       for (final item in value) {
         final found = _jsonImageValue(item);
@@ -335,26 +585,75 @@ abstract final class _ShortsPageParser {
     return '';
   }
 
+  /// Current shortie payloads put the creator flat on the video object:
+  /// `avatar`, `profileUrl`, `name`. `name` alone is too generic to trust,
+  /// so it counts only next to a `profileUrl`.
+  static CreatorSummary? _flatCreator(Map<dynamic, dynamic> map) {
+    final profileUrl = map['profileUrl'];
+    if (profileUrl is! String || profileUrl.trim().isEmpty) return null;
+    final creator = _jsonCreator({
+      'name': map['name'],
+      'profileUrl': profileUrl,
+      'avatar': map['avatar'],
+    });
+    final badges = map['badges'];
+    if (creator == null || badges is! Map || badges['verified'] != true) {
+      return creator;
+    }
+    return CreatorSummary(
+      name: creator.name,
+      pageUrl: creator.pageUrl,
+      avatarUrl: creator.avatarUrl,
+      kind: creator.kind,
+      verified: true,
+    );
+  }
+
+  /// [_flatCreator] for object literals that are not valid JSON.
+  static (String name, String url, String avatar)? _jsFlatCreator(
+    String source,
+  ) {
+    final match = _profileUrlKeyPattern.firstMatch(source);
+    if (match == null) return null;
+    final around = source.substring(
+      (match.start - 300).clamp(0, source.length),
+      (match.end + 400).clamp(0, source.length),
+    );
+    final after = source.substring(
+      match.start,
+      (match.end + 400).clamp(0, source.length),
+    );
+    final name = _jsStringField(after, const ['name']);
+    final url = _jsStringField(after, const ['profileUrl']);
+    if (name.isEmpty || url.isEmpty) return null;
+    return (name, url, _jsStringField(around, const ['avatar']));
+  }
+
   static CreatorSummary? _jsonCreator(Object? value) {
     if (value is List && value.isNotEmpty) return _jsonCreator(value.first);
     if (value is! Map) return null;
-    final name = _firstText([
+    final name = firstText([
       value['name'],
       value['username'],
       value['userName'],
       value['title'],
     ]);
     if (name.isEmpty) return null;
-    final pageUrl = _absoluteSiteUrl(
-      _firstText([value['url'], value['pageUrl'], value['profileUrl']]),
+    final pageUrl = absoluteSiteUrl(
+      firstText([value['url'], value['pageUrl'], value['profileUrl']]),
     );
+    final badges = value['badges'];
+    final verified =
+        value['verified'] == true ||
+        (badges is Map && badges['verified'] == true);
     return CreatorSummary(
       name: name,
       pageUrl: pageUrl,
       avatarUrl: _jsonImageValue(
         value['avatar'] ?? value['image'] ?? value['thumbnailUrl'],
       ),
-      kind: _creatorKind(pageUrl),
+      kind: creatorKind(pageUrl),
+      verified: verified,
     );
   }
 
@@ -365,30 +664,18 @@ abstract final class _ShortsPageParser {
       if (item is String && item.trim().isNotEmpty) {
         names.add(item.trim());
       } else if (item is Map) {
-        final name = _firstText([for (final key in keys) item[key]]);
+        final name = firstText([for (final key in keys) item[key]]);
         if (name.isNotEmpty) names.add(name);
       }
     }
     return names;
   }
 
-  static double _decimalValue(Object? value) {
-    if (value is num) return value.toDouble();
-    return double.tryParse(value?.toString() ?? '') ?? 0;
-  }
-
-  static String? _nullableText(Object? value) {
-    final text = value?.toString().trim() ?? '';
-    return text.isEmpty ? null : text;
-  }
-
   static String _durationValue(Object? value) {
     if (value is num) return clockTime(Duration(seconds: value.round()));
     final text = value?.toString().trim() ?? '';
     if (text.isEmpty || !text.startsWith('PT')) return text;
-    final match = RegExp(
-      r'^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$',
-    ).firstMatch(text);
+    final match = _isoDurationPattern.firstMatch(text);
     if (match == null) return text;
     final duration = Duration(
       hours: int.tryParse(match.group(1) ?? '') ?? 0,
@@ -463,7 +750,9 @@ abstract final class _ShortsPageParser {
         final length = index - start + 1;
         if (length > 20 && length <= 200000) {
           final candidate = source.substring(start, index + 1);
-          if (candidate.contains('video_id') || candidate.contains('viewkey')) {
+          if (candidate.contains('video_id') ||
+              candidate.contains('viewkey') ||
+              candidate.contains('vkey')) {
             candidates.add(candidate);
           }
         }
@@ -475,15 +764,15 @@ abstract final class _ShortsPageParser {
 
   static VideoSummary? _embeddedVideoFromJsText(String source) {
     final id = _jsStringField(source, const [
+      'vkey',
       'video_id',
       'videoId',
       'videoID',
-      'vkey',
       'videoKey',
       'viewkey',
     ]);
     if (id.isEmpty) return null;
-    final title = _decodeHtmlText(
+    final title = decodeHtmlText(
       _jsStringField(source, const [
         'title',
         'videoTitle',
@@ -491,7 +780,7 @@ abstract final class _ShortsPageParser {
         'name',
       ]),
     );
-    final thumbnailUrl = _absoluteSiteUrl(
+    final thumbnailUrl = absoluteSiteUrl(
       _jsStringField(source, const [
         'default_thumb',
         'thumbnailUrl',
@@ -506,36 +795,44 @@ abstract final class _ShortsPageParser {
     );
     if (title.isEmpty || thumbnailUrl.isEmpty) return null;
 
-    final rawPageUrl = _absoluteSiteUrl(
+    final rawPageUrl = absoluteSiteUrl(
       _jsStringField(source, const [
+        'shortieUrl',
         'pageUrl',
         'page_url',
         'videoPageUrl',
         'linkUrl',
-        'shortieUrl',
         'link',
         'url',
       ]),
     );
-    final pageUrl = rawPageUrl.contains('viewkey=')
+    final pageUrl =
+        rawPageUrl.contains('viewkey=') || rawPageUrl.contains('/shorties/')
         ? rawPageUrl
         : Uri.https(SiteProfile.host, '/view_video.php', {
             'viewkey': id,
           }).toString();
-    final creatorName = _jsStringField(source, const [
-      'uploaderName',
-      'uploader_name',
-      'username',
-      'userName',
-      'authorName',
-    ]);
-    final creatorUrl = _absoluteSiteUrl(
+    final flat = _jsFlatCreator(source);
+    final creatorName = firstText([
       _jsStringField(source, const [
-        'uploaderUrl',
-        'uploader_url',
-        'userUrl',
-        'profileUrl',
-        'authorUrl',
+        'uploaderName',
+        'uploader_name',
+        'username',
+        'userName',
+        'authorName',
+      ]),
+      flat?.$1,
+    ]);
+    final creatorUrl = absoluteSiteUrl(
+      firstText([
+        _jsStringField(source, const [
+          'uploaderUrl',
+          'uploader_url',
+          'userUrl',
+          'profileUrl',
+          'authorUrl',
+        ]),
+        flat?.$2,
       ]),
     );
     final durationText = _jsStringField(source, const [
@@ -545,12 +842,29 @@ abstract final class _ShortsPageParser {
     final durationSeconds = _jsNumberField(source, const [
       'duration',
       'videoDuration',
+      'video_duration',
       'length',
     ]);
-    final rawRating = _jsNumberField(source, const [
+    var rating = _jsNumberField(source, const [
       'rating',
       'ratingPercentage',
     ]).toDouble();
+    var ratingCount = _jsNumberField(source, const ['ratings', 'ratingCount']);
+    if (rating <= 0) {
+      final likes = _jsNumberField(source, const ['likeNumber', 'likes']);
+      final dislikes = _jsNumberField(source, const [
+        'dislikeNumber',
+        'dislikes',
+      ]);
+      final total = likes + dislikes;
+      if (total > 0) {
+        rating = (likes * 100) / total;
+        ratingCount = total;
+      }
+    } else if (rating <= 1) {
+      rating *= 100;
+    }
+
     return VideoSummary(
       id: id,
       title: title,
@@ -560,8 +874,8 @@ abstract final class _ShortsPageParser {
           ? _durationValue(durationText)
           : _durationValue(durationSeconds),
       views: _jsNumberField(source, const ['views', 'viewCount']),
-      rating: rawRating > 0 && rawRating <= 1 ? rawRating * 100 : rawRating,
-      ratingCount: _jsNumberField(source, const ['ratings', 'ratingCount']),
+      rating: rating,
+      ratingCount: ratingCount,
       publishDate: _jsStringField(source, const [
         'publish_date',
         'publishDate',
@@ -570,7 +884,7 @@ abstract final class _ShortsPageParser {
       tags: const [],
       categories: const [],
       performers: const [],
-      previewUrl: _nullableText(
+      previewUrl: nullableText(
         _jsStringField(source, const ['previewUrl', 'preview_url', 'segment']),
       ),
       creator: creatorName.isEmpty
@@ -578,25 +892,40 @@ abstract final class _ShortsPageParser {
           : CreatorSummary(
               name: creatorName,
               pageUrl: creatorUrl,
-              kind: _creatorKind(creatorUrl),
+              avatarUrl: absoluteSiteUrl(flat?.$3 ?? ''),
+              kind: creatorKind(creatorUrl),
+              verified: _jsVerifiedPattern.hasMatch(source),
             ),
     );
   }
 
+  static final _doubleQuotedFieldCache = <String, RegExp>{};
+  static final _singleQuotedFieldCache = <String, RegExp>{};
+  static final _numberFieldCache = <String, RegExp>{};
+
   static String _jsStringField(String source, List<String> keys) {
     for (final key in keys) {
-      final escapedKey = RegExp.escape(key);
-      final doubleQuoted = RegExp(
-        "(?:[\"']?$escapedKey[\"']?)\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"",
-        dotAll: true,
-      ).firstMatch(source);
+      final doubleQuoted = _doubleQuotedFieldCache
+          .putIfAbsent(
+            key,
+            () => RegExp(
+              "(?:^|[{,\\s])[\"']?${RegExp.escape(key)}[\"']?\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"",
+              dotAll: true,
+            ),
+          )
+          .firstMatch(source);
       if (doubleQuoted != null) {
         return _decodeJsLiteral(doubleQuoted.group(1) ?? '').trim();
       }
-      final singleQuoted = RegExp(
-        "(?:[\"']?$escapedKey[\"']?)\\s*:\\s*'((?:\\\\.|[^'\\\\])*)'",
-        dotAll: true,
-      ).firstMatch(source);
+      final singleQuoted = _singleQuotedFieldCache
+          .putIfAbsent(
+            key,
+            () => RegExp(
+              "(?:^|[{,\\s])[\"']?${RegExp.escape(key)}[\"']?\\s*:\\s*'((?:\\\\.|[^'\\\\])*)'",
+              dotAll: true,
+            ),
+          )
+          .firstMatch(source);
       if (singleQuoted != null) {
         return _decodeJsLiteral(singleQuoted.group(1) ?? '').trim();
       }
@@ -606,9 +935,14 @@ abstract final class _ShortsPageParser {
 
   static int _jsNumberField(String source, List<String> keys) {
     for (final key in keys) {
-      final match = RegExp(
-        "(?:[\"']?${RegExp.escape(key)}[\"']?)\\s*:\\s*(-?\\d+(?:\\.\\d+)?)",
-      ).firstMatch(source);
+      final match = _numberFieldCache
+          .putIfAbsent(
+            key,
+            () => RegExp(
+              "(?:^|[{,\\s])[\"']?${RegExp.escape(key)}[\"']?\\s*:\\s*(-?\\d+(?:\\.\\d+)?)",
+            ),
+          )
+          .firstMatch(source);
       final value = double.tryParse(match?.group(1) ?? '');
       if (value != null) return value.round();
     }

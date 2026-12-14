@@ -2,18 +2,23 @@ import 'dart:async';
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:video_player/video_player.dart';
 
 import '../../core/app_theme.dart';
 import '../../core/native_platform.dart';
 import '../../core/picture_in_picture.dart';
+import '../../core/playback_navigation.dart';
+import '../../core/tv_mode.dart';
 import '../../data/models.dart';
+import '../controllers/playback_seek_queue.dart';
 import 'common.dart';
 import 'native_video_player_utils.dart';
+import 'tv_focus.dart';
 
 part 'native_video_player_controls.dart';
+part 'native_video_player_tv.dart';
 
 typedef FullscreenChanged = void Function(bool fullscreen, double aspectRatio);
 
@@ -27,33 +32,64 @@ class NativeVideoPlayer extends StatefulWidget {
     required this.initialPosition,
     required this.onPositionChanged,
     required this.onFullscreenChanged,
+    this.headersProvider,
+    this.initTimeout = const Duration(seconds: 15),
+    this.onRefreshStreams,
+    this.onBrowseRelated,
     this.fullscreen = false,
     this.pictureInPicture = false,
     this.fill = false,
     this.interactionMode = VideoInteractionMode.standard,
+    this.onVerticalNavigation,
+    this.onOpenActions,
+    this.autofocus = false,
+    this.focusNode,
+    this.favoriteListenable,
+    this.isFavorite,
+    this.onFavoritePressed,
     super.key,
   });
 
   final List<VideoStream> streams;
   final String posterUrl;
   final Map<String, String> headers;
+
+  /// Optional dynamic headers supplier queried on every initialization/retry
+  /// attempt so refreshed session cookies are sent immediately after recovery.
+  final Map<String, String> Function()? headersProvider;
+  final Duration initTimeout;
   final Duration initialPosition;
   final ValueChanged<Duration> onPositionChanged;
   final FullscreenChanged onFullscreenChanged;
+  final Future<List<VideoStream>> Function()? onRefreshStreams;
+  final VoidCallback? onBrowseRelated;
   final bool fullscreen;
   final bool pictureInPicture;
   final bool fill;
   final VideoInteractionMode interactionMode;
+  final ValueChanged<int>? onVerticalNavigation;
+  final Future<void> Function(
+    Future<void> Function() quality,
+    Future<void> Function() speed,
+  )?
+  onOpenActions;
+  final bool autofocus;
+  final FocusNode? focusNode;
+  final Listenable? favoriteListenable;
+  final bool Function()? isFavorite;
+  final VoidCallback? onFavoritePressed;
 
   @override
   State<NativeVideoPlayer> createState() => _NativeVideoPlayerState();
 }
 
-class _NativeVideoPlayerState extends State<NativeVideoPlayer> {
+class _NativeVideoPlayerState extends State<NativeVideoPlayer>
+    with RouteAware, WidgetsBindingObserver {
   VideoPlayerController? _controller;
   late VideoStream _selectedStream;
   Timer? _hideControlsTimer;
   Timer? _seekFeedbackTimer;
+  PlaybackSeekQueue? _seekQueue;
   final _positionOverride = ValueNotifier<double?>(null);
   var _controlsVisible = true;
   var _loading = true;
@@ -69,98 +105,501 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer> {
   DateTime? _lastSurfaceTapAt;
   Offset? _lastSurfaceTapPosition;
   var _shortsPausedByUser = false;
+  var _tv = false;
+  var _menuOpen = false;
+  var _playWhenReady = true;
+  var _didRefreshStreams = false;
+  late List<VideoStream> _streams;
+  final _failedStreamUrls = <String>{};
+  Map<String, String> _lastRequestHeaders = const {};
+  RouteObserver<PageRoute<dynamic>>? _routeObserver;
+  PageRoute<dynamic>? _route;
+  var _routeActive = true;
+  var _appActive = true;
+  bool get _canPlay =>
+      _routeActive &&
+      (_appActive ||
+          widget.pictureInPicture ||
+          PictureInPictureState.instance.videoOnly);
+  Duration _resumePosition = Duration.zero;
+  final _ownedSurfaceFocus = FocusNode(debugLabel: 'Video surface');
+  FocusNode get _surfaceFocus => widget.focusNode ?? _ownedSurfaceFocus;
+  final _playFocus = FocusNode(debugLabel: 'Video play/pause');
+  late final _tvControlNodes = [
+    FocusNode(debugLabel: 'Video rewind'),
+    _playFocus,
+    FocusNode(debugLabel: 'Video forward'),
+    FocusNode(debugLabel: 'Video quality'),
+    FocusNode(debugLabel: 'Video speed'),
+    FocusNode(debugLabel: 'Video favorite'),
+    FocusNode(debugLabel: 'Video details'),
+  ];
+
+  bool get _hasFavoriteControl =>
+      widget.favoriteListenable != null &&
+      widget.isFavorite != null &&
+      widget.onFavoritePressed != null;
+
+  int get _detailsControlIndex => _hasFavoriteControl ? 6 : 5;
 
   bool get _isShorts => widget.interactionMode == VideoInteractionMode.shorts;
+
+  Map<String, String> _resolveHeaders() => Map<String, String>.unmodifiable(
+    widget.headersProvider?.call() ?? widget.headers,
+  );
 
   @override
   void initState() {
     super.initState();
-    _selectedStream = selectDefaultVideoStream(widget.streams);
-    unawaited(_initialize(_selectedStream, initial: true));
+    WidgetsBinding.instance.addObserver(this);
+    PictureInPictureState.instance.addListener(_onPictureInPictureChanged);
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _appActive = lifecycle == null || lifecycle == AppLifecycleState.resumed;
+    _resumePosition = widget.initialPosition;
+    _streams = List<VideoStream>.of(widget.streams);
+    _selectedStream = selectDefaultVideoStream(_streams);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _tv = TvMode.of(context);
+    final observer = PlaybackNavigation.of(context);
+    final route = ModalRoute.of(context);
+    if (observer != _routeObserver || route != _route) {
+      _routeObserver?.unsubscribe(this);
+      _routeObserver = observer;
+      _route = route is PageRoute<dynamic> ? route : null;
+      _routeActive = route?.isCurrent ?? true;
+      if (_route != null) observer?.subscribe(this, _route!);
+    }
+    // Resolve the device mode before selecting the native video output.
+    if (_generation == 0) {
+      unawaited(_initialize(_selectedStream, initial: true));
+    }
+  }
+
+  @override
+  void didPushNext() {
+    _routeActive = false;
+    unawaited(_syncPlaybackVisibility());
+  }
+
+  @override
+  void didPopNext() {
+    _routeActive = true;
+    unawaited(_syncPlaybackVisibility());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _appActive = state == AppLifecycleState.resumed;
+    unawaited(_syncPlaybackVisibility());
+  }
+
+  /// Closing the PiP window stops the activity before PiP mode ends, so the
+  /// background check above still sees PiP and keeps playing. Re-check once
+  /// the phase actually changes, or the audio would outlive the window.
+  void _onPictureInPictureChanged() {
+    if (mounted) unawaited(_syncPlaybackVisibility());
+  }
+
+  Future<void> _syncPlaybackVisibility() async {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) return;
+    try {
+      if (_canPlay && _playWhenReady) {
+        await controller.play();
+      } else {
+        await controller.pause();
+        _setKeepScreenOn(false);
+        if (!controller.value.hasError) {
+          _resumePosition = controller.value.position;
+          widget.onPositionChanged(_resumePosition);
+        }
+      }
+    } catch (error) {
+      _recordPlayer('PLAYER visibility_error ${sanitizePlayerError(error)}');
+    }
+  }
+
+  void _hideControls() {
+    _hideControlsTimer?.cancel();
+    if (_tv && _surfaceFocus.hasFocus) _surfaceFocus.requestFocus();
+    if (mounted) setState(() => _controlsVisible = false);
+  }
+
+  void _setMenuOpen(bool open) {
+    _menuOpen = open;
+    if (open) _hideControlsTimer?.cancel();
+  }
+
+  void _focusControls() {
+    final alreadyVisible = _controlsVisible;
+    _showControlsTemporarily();
+    if (alreadyVisible) {
+      _playFocus.requestFocus();
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _controlsVisible) _playFocus.requestFocus();
+    });
+  }
+
+  KeyEventResult _onRemoteKey(FocusNode node, KeyEvent event) {
+    if (!_tv || widget.pictureInPicture || event is KeyUpEvent) {
+      return KeyEventResult.ignored;
+    }
+    final key = event.logicalKey;
+    if (!_isShorts &&
+        key == LogicalKeyboardKey.arrowDown &&
+        (_surfaceFocus.hasPrimaryFocus || _error != null) &&
+        widget.onBrowseRelated != null) {
+      if (event is KeyDownEvent) {
+        _hideControls();
+        widget.onBrowseRelated!();
+      }
+      return KeyEventResult.handled;
+    }
+    if (_isShorts && _surfaceFocus.hasPrimaryFocus) {
+      if (key == LogicalKeyboardKey.arrowUp ||
+          key == LogicalKeyboardKey.arrowDown) {
+        // Held keys repeat every ~50 ms; each Short would create and drop a
+        // decoder, which exhausts hardware decoders on weak TVs.
+        if (event is KeyDownEvent) {
+          widget.onVerticalNavigation?.call(
+            key == LogicalKeyboardKey.arrowUp ? -1 : 1,
+          );
+        }
+        return KeyEventResult.handled;
+      }
+      // Keep the surface focused; ← leaves via the page FocusScope edge.
+      if (key == LogicalKeyboardKey.arrowRight) {
+        if (event is KeyDownEvent && !_menuOpen) {
+          unawaited(_openShortsActions());
+        }
+        return KeyEventResult.handled;
+      }
+    }
+    final activate =
+        key == LogicalKeyboardKey.select ||
+        key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter ||
+        key == LogicalKeyboardKey.gameButtonA ||
+        key == LogicalKeyboardKey.space;
+    final mediaToggle = key == LogicalKeyboardKey.mediaPlayPause;
+    if (mediaToggle || (activate && _surfaceFocus.hasPrimaryFocus)) {
+      if (event is KeyDownEvent) {
+        if (_error != null) {
+          unawaited(_retryPlayback());
+        } else {
+          unawaited(_isShorts ? _toggleShortsPlayback() : _togglePlayback());
+        }
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.mediaPlay ||
+        key == LogicalKeyboardKey.mediaPause ||
+        key == LogicalKeyboardKey.mediaStop) {
+      if (event is KeyDownEvent) {
+        final shouldPlay = key == LogicalKeyboardKey.mediaPlay;
+        final value = _controller?.value;
+        final playing = value == null || value.isBuffering
+            ? _playWhenReady
+            : value.isPlaying;
+        if (playing != shouldPlay) {
+          unawaited(_isShorts ? _toggleShortsPlayback() : _togglePlayback());
+        }
+      }
+      return KeyEventResult.handled;
+    }
+    final seekBack =
+        key == LogicalKeyboardKey.mediaRewind ||
+        (!_isShorts &&
+            _surfaceFocus.hasPrimaryFocus &&
+            key == LogicalKeyboardKey.arrowLeft);
+    final seekForward =
+        key == LogicalKeyboardKey.mediaFastForward ||
+        (!_isShorts &&
+            _surfaceFocus.hasPrimaryFocus &&
+            key == LogicalKeyboardKey.arrowRight);
+    if (seekBack || seekForward) {
+      unawaited(_seekRelative(seekBack ? -10 : 10));
+      return KeyEventResult.handled;
+    }
+    if (!_isShorts &&
+        _surfaceFocus.hasPrimaryFocus &&
+        (key == LogicalKeyboardKey.arrowUp ||
+            key == LogicalKeyboardKey.arrowDown)) {
+      if (event is KeyDownEvent) _focusControls();
+      return KeyEventResult.handled;
+    }
+    if (_controlsVisible && !_isShorts) _showControlsTemporarily();
+    return KeyEventResult.ignored;
+  }
+
+  Future<void> _openShortsActions() async {
+    final open = widget.onOpenActions;
+    if (open == null) return;
+    _setMenuOpen(true);
+    try {
+      await open(_showTvQuality, _showTvSpeed);
+    } finally {
+      _setMenuOpen(false);
+      if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+        _surfaceFocus.requestFocus();
+      }
+    }
+  }
+
+  Future<void> _retryPlayback() async {
+    _didRefreshStreams = false;
+    await _initialize(_selectedStream);
   }
 
   @override
   void didUpdateWidget(covariant NativeVideoPlayer oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.streams != widget.streams &&
-        !widget.streams.any((item) => item.url == _selectedStream.url)) {
-      _selectedStream = selectDefaultVideoStream(widget.streams);
-      unawaited(_initialize(_selectedStream));
+    if (oldWidget.pictureInPicture != widget.pictureInPicture) {
+      unawaited(_syncPlaybackVisibility());
+    }
+    if (oldWidget.streams != widget.streams) {
+      _streams = List<VideoStream>.of(widget.streams);
+      _didRefreshStreams = false;
+      if (!_streams.any((item) => item.url == _selectedStream.url)) {
+        _selectedStream = selectDefaultVideoStream(_streams);
+        unawaited(_initialize(_selectedStream));
+      }
     }
   }
 
-  Future<void> _initialize(VideoStream stream, {bool initial = false}) async {
+  Future<void> _initialize(
+    VideoStream stream, {
+    bool initial = false,
+    bool recovery = false,
+  }) async {
     final generation = ++_generation;
-    final stopwatch = Stopwatch()..start();
+    if (!recovery) _failedStreamUrls.clear();
     _reportedPlaybackError = null;
-    _recordPlayer('PLAYER start ${describeVideoStream(stream)}');
     final previous = _controller;
     final previousValue = previous?.value;
-    final position = initial
-        ? widget.initialPosition
-        : previousValue?.position ?? Duration.zero;
-    final shouldPlay = initial ? true : previousValue?.isPlaying ?? false;
-
-    if (previous != null) {
-      previous.removeListener(_onTick);
-      await previous.dispose();
-    }
-    if (!mounted || generation != _generation) return;
+    final position = _pendingSeekValue != null
+        ? Duration(milliseconds: _pendingSeekValue!.round())
+        : previousValue == null ||
+              !previousValue.isInitialized ||
+              previousValue.hasError
+        ? _resumePosition
+        : previousValue.position;
+    _resumePosition = position;
+    _playWhenReady = initial
+        ? _playWhenReady
+        : !_canPlay ||
+              previousValue?.isBuffering == true ||
+              previousValue?.hasError == true
+        ? _playWhenReady
+        : previousValue?.isPlaying ?? _playWhenReady;
+    previous?.removeListener(_onTick);
+    _seekQueue?.dispose();
+    _seekQueue = null;
+    _resetSeekFeedback();
     setState(() {
       _controller = null;
       _loading = true;
       _error = null;
       _selectedStream = stream;
-      _shortsPausedByUser = false;
+      _shortsPausedByUser = _isShorts && !_playWhenReady;
     });
-    _resetSeekFeedback();
+    // Stop exposing the old controller while its texture is being disposed.
+    if (previous != null) await previous.dispose();
+    if (!mounted || generation != _generation) return;
 
-    final controller = VideoPlayerController.networkUrl(
-      Uri.parse(stream.url),
-      httpHeaders: widget.headers,
-      videoPlayerOptions: VideoPlayerOptions(
-        preventsDisplaySleepDuringVideoPlayback: true,
-        backBufferDurationMs: 30000,
-      ),
-    );
-    try {
-      await controller.initialize();
-      if (!mounted || generation != _generation) {
-        await controller.dispose();
-        return;
-      }
-      final safePosition =
-          position < controller.value.duration - const Duration(seconds: 8)
-          ? position
-          : Duration.zero;
-      if (safePosition > Duration.zero) await controller.seekTo(safePosition);
-      await controller.setPlaybackSpeed(_speed);
-      controller.addListener(_onTick);
-      setState(() {
-        _controller = controller;
-        _loading = false;
-      });
-      stopwatch.stop();
-      _recordPlayer(
-        'PLAYER ready ${describeVideoStream(stream)} '
-        'ms=${stopwatch.elapsedMilliseconds} '
-        'duration=${controller.value.duration.inSeconds}s',
-      );
-      if (shouldPlay) await controller.play();
-      if (!_isShorts) _showControlsTemporarily();
-    } catch (error) {
-      stopwatch.stop();
-      _recordPlayer(
-        'PLAYER init_error ${describeVideoStream(stream)} '
-        'ms=${stopwatch.elapsedMilliseconds} error=${sanitizePlayerError(error)}',
-      );
-      await controller.dispose();
+    final candidates = streamFallbackOrder(
+      stream,
+      _streams,
+    ).where((candidate) => !_failedStreamUrls.contains(candidate.url)).toList();
+    Object? lastError;
+    for (var attempt = 0; attempt < candidates.length; attempt++) {
       if (!mounted || generation != _generation) return;
-      _setKeepScreenOn(false);
-      setState(() {
-        _loading = false;
-        _error = 'Не удалось запустить этот поток.';
-      });
+      final candidate = candidates[attempt];
+      final stopwatch = Stopwatch()..start();
+      if (mounted) {
+        setState(() {
+          _selectedStream = candidate;
+          _loading = true;
+          _error = null;
+        });
+      }
+      _recordPlayer(
+        'PLAYER start ${describeVideoStream(candidate)} '
+        'attempt=${attempt + 1}/${candidates.length}',
+      );
+      VideoPlayerController? failedController;
+      try {
+        final requestHeaders = _resolveHeaders();
+        _lastRequestHeaders = requestHeaders;
+        final controller = VideoPlayerController.networkUrl(
+          Uri.parse(candidate.url),
+          httpHeaders: requestHeaders,
+          // BRAVIA's HLS decoder can stall after seeking into a Flutter texture.
+          // A native SurfaceView keeps seek/paused-frame rendering working on TV.
+          viewType: _tv && !_isShorts
+              ? VideoViewType.platformView
+              : VideoViewType.textureView,
+          videoPlayerOptions: VideoPlayerOptions(
+            preventsDisplaySleepDuringVideoPlayback: true,
+            backBufferDurationMs: 30000,
+          ),
+        );
+        failedController = controller;
+        final attemptTimeout =
+            !candidate.isHls &&
+                widget.initTimeout == const Duration(seconds: 15)
+            ? const Duration(seconds: 30)
+            : widget.initTimeout;
+        await controller.initialize().timeout(attemptTimeout);
+        if (!mounted || generation != _generation) {
+          await controller.dispose();
+          return;
+        }
+        final safePosition =
+            initial &&
+                position >=
+                    controller.value.duration - const Duration(seconds: 8)
+            ? Duration.zero
+            : position > controller.value.duration
+            ? controller.value.duration
+            : position;
+        if (safePosition > Duration.zero) {
+          await controller.seekTo(safePosition);
+        }
+        await controller.setPlaybackSpeed(_speed);
+        if (!mounted || generation != _generation) {
+          await controller.dispose();
+          return;
+        }
+        _seekQueue = PlaybackSeekQueue(
+          debounce: _tv ? const Duration(milliseconds: 180) : Duration.zero,
+          seek: (position) async {
+            if (controller != _controller) return;
+            _recordPlayer('PLAYER seek target=${position.inSeconds}s');
+            await controller.seekTo(position);
+          },
+          onSettled: (position) {
+            if (!mounted || controller != _controller) return;
+            _resumePosition = position;
+            // Keep the preview until a playback tick confirms the new position.
+            final seekGeneration = _seekGeneration;
+            _seekFeedbackTimer?.cancel();
+            _seekFeedbackTimer = Timer(
+              const Duration(seconds: 8),
+              () => _clearSeekFeedback(seekGeneration),
+            );
+          },
+          onError: (error) {
+            if (!mounted || controller != _controller) return;
+            _recordPlayer('PLAYER seek_error ${sanitizePlayerError(error)}');
+            _clearSeekFeedback(_seekGeneration);
+          },
+        );
+        controller.addListener(_onTick);
+        setState(() {
+          _controller = controller;
+          _loading = false;
+          _error = null;
+        });
+        stopwatch.stop();
+        if (attempt > 0) {
+          _recordPlayer(
+            'PLAYER fallback_ok from=${stream.quality} '
+            'to=${candidate.quality}',
+          );
+        }
+        _recordPlayer(
+          'PLAYER ready ${describeVideoStream(candidate)} '
+          'ms=${stopwatch.elapsedMilliseconds} '
+          'duration=${controller.value.duration.inSeconds}s',
+        );
+        if (_playWhenReady && _canPlay) await controller.play();
+        if (!mounted || generation != _generation) return;
+        if (_tv &&
+            ((initial && !_isShorts && widget.fullscreen) ||
+                widget.autofocus)) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted &&
+                ModalRoute.of(context)?.isCurrent == true &&
+                (widget.fullscreen ||
+                    _surfaceFocus.enclosingScope?.hasFocus == true)) {
+              _surfaceFocus.requestFocus();
+            }
+          });
+          WidgetsBinding.instance.ensureVisualUpdate();
+        }
+        if (!_isShorts) _showControlsTemporarily();
+        return;
+      } catch (error) {
+        stopwatch.stop();
+        if (!mounted || generation != _generation) {
+          await failedController?.dispose();
+          return;
+        }
+        if (failedController == _controller) {
+          _controller?.removeListener(_onTick);
+          _controller = null;
+          _seekQueue?.dispose();
+          _seekQueue = null;
+        }
+        lastError = error;
+        _failedStreamUrls.add(candidate.url);
+        _recordPlayer(
+          'PLAYER init_error ${describeVideoStream(candidate)} '
+          'ms=${stopwatch.elapsedMilliseconds} '
+          'error=${sanitizePlayerError(error)}',
+        );
+        await failedController?.dispose();
+      }
+    }
+
+    if (!mounted || generation != _generation) return;
+    if (await _tryRefreshStreams(generation)) return;
+    _setKeepScreenOn(false);
+    final tried = candidates.map((item) => item.quality).join('/');
+    setState(() {
+      _controller = null;
+      _loading = false;
+      _error =
+          'Не удалось запустить поток ($tried). '
+          '${lastError == null ? '' : 'Проверьте сеть или выберите другое качество.'}';
+    });
+  }
+
+  Future<bool> _tryRefreshStreams(int generation) async {
+    final refresh = widget.onRefreshStreams;
+    if (_didRefreshStreams || refresh == null) return false;
+    _didRefreshStreams = true;
+    _recordPlayer('PLAYER refresh_streams');
+    try {
+      final previousHeaders = _lastRequestHeaders;
+      final fresh = await refresh();
+      if (!mounted || generation != _generation || fresh.isEmpty) return false;
+      final urls = _streams.map((stream) => stream.url).toSet();
+      final hasNewStream = fresh.any((stream) => !urls.contains(stream.url));
+      final nextHeaders = _resolveHeaders();
+      final headersChanged = !mapEquals(previousHeaders, nextHeaders);
+      if (!hasNewStream && !headersChanged) return false;
+      _streams = List<VideoStream>.of(fresh);
+      if (headersChanged) _failedStreamUrls.clear();
+      final untried = _streams
+          .where((stream) => !_failedStreamUrls.contains(stream.url))
+          .toList(growable: false);
+      if (untried.isEmpty) return false;
+      final next = selectDefaultVideoStream(untried);
+      await _initialize(next, recovery: true);
+      return true;
+    } catch (error) {
+      _recordPlayer(
+        'PLAYER refresh_streams_error ${sanitizePlayerError(error)}',
+      );
+      return false;
     }
   }
 
@@ -176,23 +615,40 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer> {
           'PLAYER runtime_error ${describeVideoStream(_selectedStream)} '
           'error=${sanitizePlayerError(description)}',
         );
-        _setKeepScreenOn(false);
-        if (mounted) {
-          setState(() => _error = 'Воспроизведение потока прервано.');
+        _failedStreamUrls.add(_selectedStream.url);
+        final fallback = streamFallbackOrder(_selectedStream, _streams)
+            .where((stream) => !_failedStreamUrls.contains(stream.url))
+            .firstOrNull;
+        if (fallback != null) {
+          _recordPlayer('PLAYER runtime_fallback to=${fallback.quality}');
+          unawaited(_initialize(fallback, recovery: true));
+          return;
         }
+        final generation = _generation;
+        unawaited(() async {
+          if (await _tryRefreshStreams(generation)) return;
+          _setKeepScreenOn(false);
+          if (mounted && generation == _generation) {
+            setState(() => _error = 'Воспроизведение потока прервано.');
+          }
+        }());
       }
       return;
     }
     if (!value.isInitialized) return;
-    _setKeepScreenOn(value.isPlaying);
+    _resumePosition = value.position;
+    _setKeepScreenOn(value.isPlaying && _canPlay);
     final pendingSeekValue = _pendingSeekValue;
     if (pendingSeekValue != null &&
+        _seekQueue?.hasPending != true &&
+        !value.isBuffering &&
         (controller.value.position.inMilliseconds - pendingSeekValue).abs() <=
             1200) {
       _clearSeekFeedback(_seekGeneration);
     }
     final second = controller.value.position.inSeconds;
     if (second >= 0 && (second - _lastReportedSecond).abs() >= 10) {
+      _resumePosition = controller.value.position;
       _lastReportedSecond = second;
       widget.onPositionChanged(controller.value.position);
     }
@@ -201,7 +657,7 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer> {
   void _setKeepScreenOn(bool enabled) {
     if (_keepScreenOn == enabled) return;
     _keepScreenOn = enabled;
-    unawaited(DisplayWakeLock.setEnabled(enabled));
+    unawaited(DisplayWakeLock.setEnabled(enabled, owner: this));
   }
 
   void _recordPlayer(String message) {
@@ -209,22 +665,23 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer> {
   }
 
   void _showControlsTemporarily() {
+    if (!mounted) return;
     _hideControlsTimer?.cancel();
-    if (mounted && !_controlsVisible) {
+    if (!_controlsVisible) {
       setState(() => _controlsVisible = true);
     }
     final controller = _controller;
-    if (controller?.value.isPlaying == true) {
+    if (controller?.value.isPlaying == true && !_menuOpen && !_scrubbing) {
       _hideControlsTimer = Timer(const Duration(seconds: 3), () {
-        if (mounted) setState(() => _controlsVisible = false);
+        if (_tv && _tvControlNodes.any((node) => node.hasFocus)) return;
+        if (mounted) _hideControls();
       });
     }
   }
 
   void _toggleControls() {
     if (_controlsVisible) {
-      _hideControlsTimer?.cancel();
-      setState(() => _controlsVisible = false);
+      _hideControls();
     } else {
       _showControlsTemporarily();
     }
@@ -232,22 +689,43 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer> {
 
   Future<void> _togglePlayback() async {
     final controller = _controller;
-    if (controller == null) return;
-    if (controller.value.isPlaying) {
-      await controller.pause();
-      _hideControlsTimer?.cancel();
-      if (mounted) setState(() => _controlsVisible = true);
-    } else {
-      await controller.play();
-      _showControlsTemporarily();
+    if (controller == null ||
+        !controller.value.isInitialized ||
+        controller.value.hasError) {
+      _playWhenReady = !_playWhenReady;
+      return;
+    }
+    try {
+      if (controller.value.isPlaying ||
+          (controller.value.isBuffering && _playWhenReady)) {
+        _playWhenReady = false;
+        await controller.pause();
+        if (!mounted) return;
+        _hideControlsTimer?.cancel();
+        setState(() => _controlsVisible = true);
+      } else {
+        _playWhenReady = true;
+        if (_canPlay) await controller.play();
+        if (!mounted) return;
+        _showControlsTemporarily();
+      }
+    } catch (error) {
+      _recordPlayer('PLAYER toggle_error ${sanitizePlayerError(error)}');
     }
   }
 
   Future<void> _toggleShortsPlayback() async {
     final controller = _controller;
-    if (controller == null || !controller.value.isInitialized) return;
+    if (controller == null ||
+        !controller.value.isInitialized ||
+        controller.value.hasError) {
+      _playWhenReady = !_playWhenReady;
+      if (mounted) setState(() => _shortsPausedByUser = !_playWhenReady);
+      return;
+    }
 
     if (controller.value.isPlaying) {
+      _playWhenReady = false;
       final operation = controller.pause();
       if (mounted && controller == _controller) {
         setState(() => _shortsPausedByUser = true);
@@ -270,7 +748,8 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer> {
       setState(() => _shortsPausedByUser = false);
     }
     try {
-      await controller.play();
+      _playWhenReady = true;
+      if (_canPlay) await controller.play();
     } catch (error) {
       _recordPlayer('PLAYER shorts_play_error ${sanitizePlayerError(error)}');
       if (mounted && controller == _controller && wasPausedByUser) {
@@ -322,7 +801,7 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer> {
         : requestedPosition > duration
         ? duration
         : requestedPosition;
-    final generation = ++_seekGeneration;
+    ++_seekGeneration;
     final positionInMilliseconds = position.inMilliseconds.toDouble();
 
     _seekFeedbackTimer?.cancel();
@@ -330,26 +809,7 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer> {
     _positionOverride.value = positionInMilliseconds;
     _showControlsTemporarily();
 
-    try {
-      await controller.seekTo(position);
-      if (!mounted ||
-          controller != _controller ||
-          generation != _seekGeneration) {
-        return;
-      }
-      if ((controller.value.position.inMilliseconds - positionInMilliseconds)
-              .abs() <=
-          1200) {
-        _clearSeekFeedback(generation);
-      } else {
-        _seekFeedbackTimer = Timer(
-          const Duration(seconds: 4),
-          () => _clearSeekFeedback(generation),
-        );
-      }
-    } catch (_) {
-      _clearSeekFeedback(generation);
-    }
+    _seekQueue?.request(position);
   }
 
   void _clearSeekFeedback(int generation) {
@@ -371,8 +831,13 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer> {
 
   Future<void> _setSpeed(double speed) async {
     _speed = speed;
-    await _controller?.setPlaybackSpeed(speed);
-    if (mounted) setState(() {});
+    try {
+      await _controller?.setPlaybackSpeed(speed);
+    } catch (error) {
+      _recordPlayer('PLAYER speed_error ${sanitizePlayerError(error)}');
+    }
+    if (!mounted) return;
+    setState(() {});
     _showControlsTemporarily();
   }
 
@@ -424,16 +889,32 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    PictureInPictureState.instance.removeListener(_onPictureInPictureChanged);
+    _routeObserver?.unsubscribe(this);
     _generation++;
     _setKeepScreenOn(false);
     _hideControlsTimer?.cancel();
     _seekFeedbackTimer?.cancel();
+    _seekQueue?.dispose();
     _positionOverride.dispose();
+    _ownedSurfaceFocus.dispose();
+    for (final node in _tvControlNodes) {
+      node.dispose();
+    }
     final controller = _controller;
+    _controller = null;
     if (controller != null) {
       controller.removeListener(_onTick);
-      widget.onPositionChanged(controller.value.position);
+      final value = controller.value;
+      if (value.isInitialized && !value.hasError) {
+        widget.onPositionChanged(value.position);
+      } else if (_resumePosition > Duration.zero) {
+        widget.onPositionChanged(_resumePosition);
+      }
       unawaited(controller.dispose());
+    } else if (_resumePosition > Duration.zero) {
+      widget.onPositionChanged(_resumePosition);
     }
     super.dispose();
   }
@@ -441,74 +922,112 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer> {
   @override
   Widget build(BuildContext context) {
     final mediaAspectRatio = _mediaAspectRatio;
-    final surface = GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTapUp: widget.pictureInPicture
-          ? null
-          : (details) {
-              final width = context.size?.width ?? 1;
-              _handleSurfaceTap(details.localPosition, width);
-            },
-      child: ColoredBox(
-        color: Colors.black,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            if (widget.posterUrl.isNotEmpty &&
-                (_controller == null || _loading))
-              CachedNetworkImage(
-                imageUrl: widget.posterUrl,
-                httpHeaders: VideoCard.imageHeaders,
-                fit: BoxFit.cover,
-                errorWidget: (_, _, _) => const SizedBox.shrink(),
-              ),
-            if (_controller != null && _controller!.value.isInitialized)
-              Center(
-                child: AspectRatio(
-                  aspectRatio: _controller!.value.aspectRatio == 0
-                      ? 16 / 9
-                      : _controller!.value.aspectRatio,
-                  child: VideoPlayer(_controller!),
-                ),
-              ),
-            if (_loading) const Center(child: CircularProgressIndicator()),
-            if (_error != null)
-              Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(
-                        Icons.error_outline_rounded,
-                        color: AppColors.smoke,
-                        size: 36,
-                      ),
-                      const SizedBox(height: 10),
-                      Text(_error!, textAlign: TextAlign.center),
-                      const SizedBox(height: 12),
-                      FilledButton.icon(
-                        onPressed: () =>
-                            unawaited(_initialize(_selectedStream)),
-                        icon: const Icon(Icons.refresh),
-                        label: const Text('Повторить'),
-                      ),
-                    ],
+    final surface = Focus(
+      focusNode: _surfaceFocus,
+      canRequestFocus: _tv && !widget.pictureInPicture,
+      autofocus: _tv && (!_isShorts || widget.autofocus),
+      onKeyEvent: _onRemoteKey,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapUp: widget.pictureInPicture
+            ? null
+            : (details) {
+                final width = context.size?.width ?? 1;
+                _handleSurfaceTap(details.localPosition, width);
+              },
+        child: ColoredBox(
+          color: Colors.black,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              // The poster takes exactly the box the video will play in, so
+              // the picture keeps its framing when playback starts; it used
+              // to cover the whole surface and then jump to the video's size.
+              if (widget.posterUrl.isNotEmpty && !_videoRevealed)
+                Center(
+                  child: AspectRatio(
+                    aspectRatio: mediaAspectRatio,
+                    child: CachedNetworkImage(
+                      imageUrl: widget.posterUrl,
+                      httpHeaders: VideoCard.imageHeaders,
+                      fit: BoxFit.cover,
+                      fadeInDuration: Duration.zero,
+                      errorWidget: (_, _, _) => const SizedBox.shrink(),
+                    ),
                   ),
                 ),
-              ),
-            if (_controller != null &&
-                _error == null &&
-                !widget.pictureInPicture &&
-                !_isShorts)
-              _buildControls(),
-            if (_controller != null &&
-                _error == null &&
-                !widget.pictureInPicture &&
-                _isShorts &&
-                _shortsPausedByUser)
-              _buildShortsPauseIndicator(),
-          ],
+              if (_controller != null && _controller!.value.isInitialized)
+                ValueListenableBuilder<VideoPlayerValue>(
+                  valueListenable: _controller!,
+                  builder: (context, value, child) {
+                    _revealWhenFirstFrame(value);
+                    return AnimatedOpacity(
+                      opacity: _videoRevealed ? 1 : 0,
+                      duration: const Duration(milliseconds: 150),
+                      child: child,
+                    );
+                  },
+                  child: Center(
+                    child: AspectRatio(
+                      aspectRatio: _controller!.value.aspectRatio == 0
+                          ? 16 / 9
+                          : _controller!.value.aspectRatio,
+                      child: VideoPlayer(_controller!),
+                    ),
+                  ),
+                ),
+              if (_loading) const Center(child: CircularProgressIndicator()),
+              if (_error != null)
+                Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.error_outline_rounded,
+                          color: AppColors.smoke,
+                          size: 36,
+                        ),
+                        const SizedBox(height: 10),
+                        Text(_error!, textAlign: TextAlign.center),
+                        const SizedBox(height: 12),
+                        Wrap(
+                          spacing: 12,
+                          runSpacing: 12,
+                          alignment: WrapAlignment.center,
+                          children: [
+                            FilledButton.icon(
+                              autofocus: _tv,
+                              onPressed: () => unawaited(_retryPlayback()),
+                              icon: const Icon(Icons.refresh),
+                              label: const Text('Повторить'),
+                            ),
+                            if (_tv && _streams.length > 1)
+                              FilledButton.tonalIcon(
+                                onPressed: () => unawaited(_showTvQuality()),
+                                icon: const Icon(Icons.high_quality_outlined),
+                                label: const Text('Качество'),
+                              ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              if (_controller != null &&
+                  _error == null &&
+                  !widget.pictureInPicture &&
+                  !_isShorts)
+                _tv ? _buildTvControls() : _buildPhoneControls(),
+              if (_controller != null &&
+                  _error == null &&
+                  !widget.pictureInPicture &&
+                  _isShorts &&
+                  _shortsPausedByUser)
+                _buildShortsPauseIndicator(),
+            ],
+          ),
         ),
       ),
     );
@@ -524,6 +1043,28 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer> {
     );
   }
 
+  /// The controller whose first frame is on screen. Until then the poster
+  /// stays visible underneath; a texture that has not decoded a frame yet
+  /// is black, which flashed between the preview and the video.
+  VideoPlayerController? _revealedController;
+  bool get _videoRevealed =>
+      _controller != null && identical(_revealedController, _controller);
+
+  void _revealWhenFirstFrame(VideoPlayerValue value) {
+    if (_videoRevealed) return;
+    final hasFrame =
+        value.isInitialized &&
+        !value.isBuffering &&
+        (value.position > Duration.zero || (!value.isPlaying && !_loading));
+    if (!hasFrame) return;
+    final controller = _controller;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && identical(controller, _controller) && !_videoRevealed) {
+        setState(() => _revealedController = controller);
+      }
+    });
+  }
+
   double get _mediaAspectRatio {
     final controllerRatio = _controller?.value.aspectRatio ?? 0;
     if (controllerRatio.isFinite && controllerRatio > 0) {
@@ -531,109 +1072,6 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer> {
     }
     final streamRatio = _selectedStream.aspectRatio;
     return streamRatio > 0 ? streamRatio : 16 / 9;
-  }
-
-  Widget _buildControls() {
-    final controller = _controller!;
-    return IgnorePointer(
-      ignoring: !_controlsVisible,
-      child: AnimatedOpacity(
-        opacity: _controlsVisible ? 1 : 0,
-        duration: const Duration(milliseconds: 180),
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [
-                Colors.black.withValues(alpha: 0.72),
-                Colors.transparent,
-                Colors.black.withValues(alpha: 0.82),
-              ],
-              stops: const [0, 0.45, 1],
-            ),
-          ),
-          child: SafeArea(
-            top: widget.fullscreen || widget.fill,
-            bottom: widget.fullscreen || widget.fill,
-            child: Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(8, 4, 8, 0),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    children: [
-                      PopupMenuButton<double>(
-                        tooltip: 'Скорость воспроизведения',
-                        initialValue: _speed,
-                        onSelected: (speed) => unawaited(_setSpeed(speed)),
-                        itemBuilder: (_) => [
-                          for (final speed in const [0.5, 1.0, 1.25, 1.5, 2.0])
-                            PopupMenuItem(
-                              value: speed,
-                              child: Text('${speed}x'),
-                            ),
-                        ],
-                        child: _TextControl(label: '${_speed}x'),
-                      ),
-                      const SizedBox(width: 4),
-                      PopupMenuButton<VideoStream>(
-                        tooltip: 'Качество видео',
-                        initialValue: _selectedStream,
-                        onSelected: (stream) => unawaited(_initialize(stream)),
-                        itemBuilder: (_) => [
-                          for (final stream in widget.streams.reversed)
-                            PopupMenuItem(
-                              value: stream,
-                              child: Text(stream.quality),
-                            ),
-                        ],
-                        child: _TextControl(label: _selectedStream.quality),
-                      ),
-                    ],
-                  ),
-                ),
-                Expanded(child: _buildTransportControls(controller)),
-                _buildBufferingIndicator(controller),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 0, 6, 4),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: _PlaybackTimeline(
-                          controller: controller,
-                          positionOverride: _positionOverride,
-                          onChangeStart: _beginScrub,
-                          onChanged: _updateScrub,
-                          onChangeEnd: _endScrub,
-                        ),
-                      ),
-                      _ControlButton(
-                        tooltip: 'Картинка в картинке',
-                        icon: Icons.picture_in_picture_alt_rounded,
-                        onPressed: _enterPictureInPicture,
-                      ),
-                      _ControlButton(
-                        tooltip: widget.fullscreen
-                            ? 'Выйти из полноэкранного режима'
-                            : 'На весь экран',
-                        icon: widget.fullscreen
-                            ? Icons.fullscreen_exit_rounded
-                            : Icons.fullscreen_rounded,
-                        onPressed: () => widget.onFullscreenChanged(
-                          !widget.fullscreen,
-                          _mediaAspectRatio,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
   }
 
   Widget _buildShortsPauseIndicator() {
@@ -654,58 +1092,6 @@ class _NativeVideoPlayerState extends State<NativeVideoPlayer> {
             ),
           ),
         ),
-      ),
-    );
-  }
-
-  Widget _buildTransportControls(VideoPlayerController controller) {
-    return Center(
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          _ControlButton(
-            tooltip: 'Назад на 10 секунд',
-            icon: Icons.replay_10_rounded,
-            onPressed: () => unawaited(_seekRelative(-10)),
-          ),
-          const SizedBox(width: 18),
-          ValueListenableBuilder<VideoPlayerValue>(
-            valueListenable: controller,
-            builder: (context, value, _) => IconButton.filled(
-              tooltip: value.isPlaying ? 'Пауза' : 'Воспроизвести',
-              onPressed: _togglePlayback,
-              style: IconButton.styleFrom(
-                backgroundColor: AppColors.orange,
-                foregroundColor: AppColors.ink,
-                minimumSize: const Size(58, 58),
-              ),
-              iconSize: 34,
-              icon: Icon(
-                value.isPlaying
-                    ? Icons.pause_rounded
-                    : Icons.play_arrow_rounded,
-              ),
-            ),
-          ),
-          const SizedBox(width: 18),
-          _ControlButton(
-            tooltip: 'Вперёд на 10 секунд',
-            icon: Icons.forward_10_rounded,
-            onPressed: () => unawaited(_seekRelative(10)),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildBufferingIndicator(VideoPlayerController controller) {
-    return SizedBox(
-      height: 2,
-      child: ValueListenableBuilder<VideoPlayerValue>(
-        valueListenable: controller,
-        builder: (context, value, _) => value.isBuffering
-            ? const LinearProgressIndicator(minHeight: 2)
-            : const SizedBox.shrink(),
       ),
     );
   }

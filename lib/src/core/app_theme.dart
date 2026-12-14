@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 abstract final class AppColors {
   static const ink = Color(0xFF0D0E10);
@@ -9,10 +9,64 @@ abstract final class AppColors {
   static const orangeSoft = Color(0xFFFFBC73);
   static const paper = Color(0xFFF5F2ED);
   static const smoke = Color(0xFFA9ADB4);
+
+  /// Secondary text on TV: smoke is too dim to read from a sofa.
+  static const mist = Color(0xFFD0D3D8);
   static const danger = Color(0xFFFF655F);
 }
 
 abstract final class AppTheme {
+  static ThemeData get television {
+    final base = dark;
+    final focusOverlay = WidgetStateProperty.resolveWith<Color?>(
+      (states) => states.contains(WidgetState.focused)
+          ? AppColors.orange.withValues(alpha: 0.08)
+          : null,
+    );
+    final focusSide = WidgetStateBorderSide.resolveWith(
+      (states) => states.contains(WidgetState.focused)
+          ? const BorderSide(color: AppColors.orange, width: 3)
+          : const BorderSide(color: AppColors.line),
+    );
+    final buttonStyle = ButtonStyle(
+      animationDuration: Duration.zero,
+      minimumSize: const WidgetStatePropertyAll(Size(52, 52)),
+      overlayColor: focusOverlay,
+      side: focusSide,
+    );
+    return base.copyWith(
+      splashFactory: NoSplash.splashFactory,
+      textTheme: base.textTheme.copyWith(
+        titleSmall: base.textTheme.titleSmall?.copyWith(fontSize: 16),
+        titleMedium: base.textTheme.titleMedium?.copyWith(fontSize: 18),
+        titleLarge: base.textTheme.titleLarge?.copyWith(fontSize: 24),
+        bodyMedium: base.textTheme.bodyMedium?.copyWith(fontSize: 16),
+        bodyLarge: base.textTheme.bodyLarge?.copyWith(fontSize: 18),
+        labelLarge: base.textTheme.labelLarge?.copyWith(fontSize: 16),
+      ),
+      focusColor: AppColors.orange.withValues(alpha: 0.08),
+      highlightColor: AppColors.orange.withValues(alpha: 0.08),
+      dialogTheme: base.dialogTheme.copyWith(
+        backgroundColor: AppColors.graphite,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+        titleTextStyle: base.textTheme.titleLarge?.copyWith(fontSize: 22),
+      ),
+      iconButtonTheme: IconButtonThemeData(style: buttonStyle),
+      filledButtonTheme: FilledButtonThemeData(style: buttonStyle),
+      outlinedButtonTheme: OutlinedButtonThemeData(style: buttonStyle),
+      textButtonTheme: TextButtonThemeData(style: buttonStyle),
+      chipTheme: base.chipTheme.copyWith(
+        side: focusSide,
+        labelStyle: const TextStyle(color: AppColors.paper, fontSize: 15),
+        checkmarkColor: AppColors.orangeSoft,
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      ),
+      listTileTheme: const ListTileThemeData(
+        contentPadding: EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+      ),
+    );
+  }
+
   static ThemeData get dark {
     final scheme = const ColorScheme.dark(
       primary: AppColors.orange,
@@ -108,6 +162,7 @@ abstract final class AppTheme {
           color: AppColors.orangeSoft,
           fontWeight: FontWeight.w700,
         ),
+        checkmarkColor: AppColors.orangeSoft,
         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
       ),
       inputDecorationTheme: InputDecorationTheme(

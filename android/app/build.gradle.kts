@@ -1,8 +1,21 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
+
+val keystoreProperties = Properties()
+val keystorePropertiesFile = rootProject.file("key.properties")
+if (keystorePropertiesFile.exists()) {
+    FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
+}
+val releaseStoreFilePath: String? =
+    keystoreProperties.getProperty("storeFile")
+        ?: System.getenv("PRNHUB_KEYSTORE_PATH")
+val hasReleaseSigning = !releaseStoreFilePath.isNullOrBlank()
 
 android {
     namespace = "app.prnhub.prn_hub"
@@ -14,22 +27,49 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    buildFeatures {
+        buildConfig = true
+    }
+
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "app.prnhub.prn_hub"
-        // You can update the following values to match your application needs.
-        // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = rootProject.file(releaseStoreFilePath!!)
+                storePassword =
+                    keystoreProperties.getProperty("storePassword")
+                        ?: System.getenv("PRNHUB_KEYSTORE_PASSWORD")
+                        ?: ""
+                keyAlias =
+                    keystoreProperties.getProperty("keyAlias")
+                        ?: System.getenv("PRNHUB_KEY_ALIAS")
+                        ?: ""
+                keyPassword =
+                    keystoreProperties.getProperty("keyPassword")
+                        ?: System.getenv("PRNHUB_KEY_PASSWORD")
+                        ?: ""
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
         }
     }
 }

@@ -1,50 +1,27 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:cached_network_image/cached_network_image.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../core/app_theme.dart';
+import '../../core/tv_mode.dart';
+import '../../data/catalog_filters.dart';
 import '../../data/local_library.dart';
 import '../../data/models.dart';
 import '../../data/pornhub_client.dart';
 import '../controllers/paginated_video_controller.dart';
-import '../widgets/app_navigation_bar.dart';
+import '../navigation.dart';
+import '../widgets/catalog_filter_bar.dart';
+import '../widgets/catalog_slivers.dart';
 import '../widgets/common.dart';
-import 'video_screen.dart';
+import '../widgets/tv_focus.dart';
+import 'creator_screen.dart';
+import 'tag_screen.dart';
 
 part 'browse/categories_screen.dart';
 part 'browse/home_screen.dart';
 part 'browse/library_screen.dart';
 part 'browse/search_screen.dart';
-part 'browse/video_grid_page.dart';
-
-void _openVideo(
-  BuildContext context,
-  PornhubClient client,
-  LocalLibrary library,
-  VideoSummary video,
-) {
-  Navigator.of(context).push(
-    MaterialPageRoute<void>(
-      builder: (_) =>
-          VideoScreen(summary: video, client: client, library: library),
-    ),
-  );
-}
-
-String _message(Object error) {
-  if (error is PornhubClientException) return error.message;
-  return 'Что-то пошло не так. Повторите попытку.';
-}
-
-int _durationSeconds(String raw) {
-  final parts = raw.split(':').map(int.tryParse).toList();
-  if (parts.any((item) => item == null)) return 0;
-  if (parts.length == 3) {
-    return parts[0]! * 3600 + parts[1]! * 60 + parts[2]!;
-  }
-  if (parts.length == 2) return parts[0]! * 60 + parts[1]!;
-  return int.tryParse(raw) ?? 0;
-}
 
 Future<void> _confirmClear(
   BuildContext context, {
@@ -58,6 +35,7 @@ Future<void> _confirmClear(
       content: const Text('Это действие нельзя отменить.'),
       actions: [
         TextButton(
+          autofocus: true,
           onPressed: () => Navigator.pop(context, false),
           child: const Text('Отмена'),
         ),
@@ -71,56 +49,103 @@ Future<void> _confirmClear(
   if (confirmed == true) await action();
 }
 
-void _showSettings(BuildContext context, LocalLibrary library) {
-  showModalBottomSheet<void>(
-    context: context,
-    showDragHandle: true,
-    useSafeArea: true,
-    builder: (sheetContext) => Padding(
-      padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('Настройки', style: Theme.of(context).textTheme.headlineSmall),
-          const SizedBox(height: 14),
-          const Text(
-            'Неофициальный клиент. Каталог и медиапотоки запрашиваются напрямую с сайта; приложение хранит только локальную историю и сохранённые ролики.',
-            style: TextStyle(color: AppColors.smoke, height: 1.45),
-          ),
-          const SizedBox(height: 18),
-          ListTile(
+Widget _settingsBody(
+  BuildContext hostContext,
+  BuildContext panelContext,
+  LocalLibrary library, {
+  required bool television,
+}) {
+  return Padding(
+    padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('Настройки', style: Theme.of(hostContext).textTheme.headlineSmall),
+        const SizedBox(height: 14),
+        const Text(
+          'Неофициальный клиент. История и закладки хранятся только на устройстве.',
+          style: TextStyle(color: AppColors.smoke, height: 1.45),
+        ),
+        const SizedBox(height: 18),
+        TvFocusFrame(
+          child: ListTile(
             contentPadding: EdgeInsets.zero,
+            autofocus: television,
             leading: const Icon(Icons.history_rounded),
             title: const Text('Очистить историю'),
             onTap: () async {
-              Navigator.pop(sheetContext);
-              if (!context.mounted) return;
+              Navigator.pop(panelContext);
+              if (!hostContext.mounted) return;
               await _confirmClear(
-                context,
+                hostContext,
                 title: 'Очистить историю?',
                 action: library.clearHistory,
               );
             },
           ),
-          ListTile(
+        ),
+        TvFocusFrame(
+          child: ListTile(
             contentPadding: EdgeInsets.zero,
             leading: const Icon(Icons.bookmark_remove_outlined),
             title: const Text('Очистить сохранённое'),
             onTap: () async {
-              Navigator.pop(sheetContext);
-              if (!context.mounted) return;
+              Navigator.pop(panelContext);
+              if (!hostContext.mounted) return;
               await _confirmClear(
-                context,
+                hostContext,
                 title: 'Очистить сохранённое?',
                 action: library.clearFavorites,
               );
             },
           ),
-          const SizedBox(height: 8),
-          Text('Версия 1.0.0', style: Theme.of(context).textTheme.labelSmall),
-        ],
-      ),
+        ),
+        const SizedBox(height: 8),
+        Text('Версия 1.0.0', style: Theme.of(hostContext).textTheme.labelSmall),
+      ],
     ),
+  );
+}
+
+/// App info and local data. On TV it is opened from the sidebar.
+void showAppSettings(BuildContext context, LocalLibrary library) =>
+    _showSettings(context, library);
+
+void _showSettings(BuildContext context, LocalLibrary library) {
+  if (TvMode.of(context)) {
+    unawaited(
+      showDialog<void>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          scrollable: true,
+          contentPadding: EdgeInsets.zero,
+          content: SizedBox(
+            width: 520,
+            child: _settingsBody(
+              context,
+              dialogContext,
+              library,
+              television: true,
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Закрыть'),
+            ),
+          ],
+        ),
+      ),
+    );
+    return;
+  }
+
+  showModalBottomSheet<void>(
+    context: context,
+    showDragHandle: true,
+    useSafeArea: true,
+    builder: (sheetContext) =>
+        _settingsBody(context, sheetContext, library, television: false),
   );
 }

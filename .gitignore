@@ -41,6 +41,7 @@ app.*.map.json
 /android/.gradle/
 /android/.kotlin/
 /android/.cxx/
+/android/build/
 /android/app/.cxx/
 /android/captures/
 /android/local.properties

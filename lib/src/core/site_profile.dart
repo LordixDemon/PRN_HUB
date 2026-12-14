@@ -15,20 +15,46 @@ abstract final class SiteProfile {
     'Accept-Language': acceptLanguage,
   };
 
+  static bool isSiteHost(String hostName) {
+    final normalized = hostName.trim().toLowerCase();
+    return normalized == 'pornhub.com' || normalized.endsWith('.pornhub.com');
+  }
+
   static Uri canonicalize(Uri uri) {
-    if (uri.host == 'www.pornhub.com' || uri.host == 'pornhub.com') {
-      return uri.replace(host: host);
+    var result = uri;
+    if (result.scheme == 'http') {
+      result = result.replace(scheme: 'https');
     }
-    return uri;
+    final lowerHost = result.host.toLowerCase();
+    if (lowerHost == 'www.pornhub.com' ||
+        lowerHost == 'pornhub.com' ||
+        lowerHost == 'm.pornhub.com') {
+      result = result.replace(host: host);
+    }
+    return result;
   }
 
   static String canonicalPageUrl(String pageUrl) {
-    final uri = Uri.tryParse(pageUrl);
-    return uri == null ? '$origin/' : canonicalize(uri).toString();
+    final trimmed = pageUrl.trim();
+    if (trimmed.isEmpty) return '$origin/';
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null) return '$origin/';
+    if (!uri.hasScheme) {
+      if (trimmed.startsWith('//')) {
+        final withScheme = Uri.tryParse('https:$trimmed');
+        return withScheme == null
+            ? '$origin/'
+            : canonicalize(withScheme).toString();
+      }
+      return canonicalize(Uri.parse(origin).resolveUri(uri)).toString();
+    }
+    if (uri.scheme != 'http' && uri.scheme != 'https') return '$origin/';
+    return canonicalize(uri).toString();
   }
 
   static Map<String, String> playerHeaders(String pageUrl) => {
-    'User-Agent': userAgent,
+    // CDN edges are pickier about mobile UA on some HLS hosts.
+    'User-Agent': desktopUserAgent,
     'Referer': canonicalPageUrl(pageUrl),
     'Origin': origin,
     'Accept': '*/*',

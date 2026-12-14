@@ -1,16 +1,25 @@
 part of '../browse_screens.dart';
 
+enum _CategorySegment {
+  all('Все'),
+  lesbian('Lesbian'),
+  gay('Gay'),
+  vr('VR');
+
+  const _CategorySegment(this.label);
+
+  final String label;
+}
+
 class CategoriesScreen extends StatefulWidget {
   const CategoriesScreen({
     required this.client,
     required this.library,
-    required this.onNavigate,
     super.key,
   });
 
   final PornhubClient client;
   final LocalLibrary library;
-  final ValueChanged<int> onNavigate;
 
   @override
   State<CategoriesScreen> createState() => _CategoriesScreenState();
@@ -23,6 +32,7 @@ class _CategoriesScreenState extends State<CategoriesScreen>
   var _loading = true;
   String? _error;
   var _filter = '';
+  _CategorySegment _segment = _CategorySegment.all;
 
   @override
   bool get wantKeepAlive => true;
@@ -55,21 +65,39 @@ class _CategoriesScreenState extends State<CategoriesScreen>
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = _message(error);
+        _error = userErrorMessage(error);
       });
     }
+  }
+
+  static bool _matchesSegment(String slug, _CategorySegment segment) {
+    final lower = slug.trim().toLowerCase();
+    return switch (segment) {
+      _CategorySegment.all => true,
+      _CategorySegment.lesbian =>
+        lower == 'lesbian' || lower.endsWith('-lesbian'),
+      _CategorySegment.gay => lower == 'gay' || lower.endsWith('-gay'),
+      _CategorySegment.vr =>
+        lower == 'vr' ||
+            lower == '180-1' ||
+            lower == '360-1' ||
+            lower == 'virtual-reality-1' ||
+            lower == '60fps-1' ||
+            lower.startsWith('vr-') ||
+            lower.endsWith('-vr'),
+    };
   }
 
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    final shown = _filter.isEmpty
-        ? _categories
-        : _categories
-              .where(
-                (item) => item.toLowerCase().contains(_filter.toLowerCase()),
-              )
-              .toList(growable: false);
+    final shown = _categories
+        .where(
+          (item) =>
+              _matchesSegment(item, _segment) &&
+              matchesCategoryFilter(item, _filter),
+        )
+        .toList(growable: false);
 
     return CustomScrollView(
       slivers: [
@@ -77,26 +105,58 @@ class _CategoriesScreenState extends State<CategoriesScreen>
           pinned: true,
           toolbarHeight: 72,
           titleSpacing: 16,
-          title: TextField(
-            controller: _filterController,
-            onChanged: (value) => setState(() => _filter = value.trim()),
-            textInputAction: TextInputAction.search,
-            decoration: InputDecoration(
-              hintText: 'Фильтр категорий',
-              prefixIcon: const Icon(Icons.filter_list_rounded),
-              suffixIcon: _filter.isEmpty
-                  ? null
-                  : IconButton(
-                      tooltip: 'Очистить',
-                      onPressed: () {
-                        _filterController.clear();
-                        setState(() => _filter = '');
-                      },
-                      icon: const Icon(Icons.close_rounded),
+          title: TvMode.of(context)
+              ? TvTextEntry(
+                  controller: _filterController,
+                  hint: 'Фильтр категорий',
+                  onSubmitted: (value) =>
+                      setState(() => _filter = value.trim()),
+                )
+              : TextField(
+                  controller: _filterController,
+                  onChanged: (value) => setState(() => _filter = value.trim()),
+                  textInputAction: TextInputAction.search,
+                  decoration: InputDecoration(
+                    hintText: 'Фильтр категорий',
+                    prefixIcon: const Icon(Icons.filter_list_rounded),
+                    suffixIcon: _filter.isEmpty
+                        ? null
+                        : IconButton(
+                            tooltip: 'Очистить',
+                            onPressed: () {
+                              _filterController.clear();
+                              setState(() => _filter = '');
+                            },
+                            icon: const Icon(Icons.close_rounded),
+                          ),
+                  ),
+                ),
+        ),
+        if (!_loading && _error == null && _categories.isNotEmpty)
+          SliverToBoxAdapter(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+              child: Row(
+                children: [
+                  for (final segment in _CategorySegment.values) ...[
+                    TvFocusFrame(
+                      child: ChoiceChip(
+                        selected: _segment == segment,
+                        onSelected: (_) {
+                          if (_segment != segment) {
+                            setState(() => _segment = segment);
+                          }
+                        },
+                        label: Text(segment.label),
+                      ),
                     ),
+                    const SizedBox(width: 8),
+                  ],
+                ],
+              ),
             ),
           ),
-        ),
         if (_loading)
           const SliverFillRemaining(
             child: Center(child: CircularProgressIndicator()),
@@ -132,54 +192,52 @@ class _CategoriesScreenState extends State<CategoriesScreen>
                 final category = shown[index];
                 return Semantics(
                   button: true,
-                  label: 'Категория $category',
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(14),
-                    onTap: () => Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => VideoGridPage(
-                          title: category,
-                          category: category,
-                          client: widget.client,
-                          library: widget.library,
-                          onNavigate: widget.onNavigate,
+                  label: 'Категория ${categoryLabel(category)}',
+                  child: TvFocusFrame(
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(14),
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => TagScreen(
+                            initialCategory: category,
+                            initialTags: const [],
+                            client: widget.client,
+                            library: widget.library,
+                            onOpenVideo: (context, video) => openVideoScreen(
+                              context,
+                              widget.client,
+                              widget.library,
+                              video,
+                            ),
+                          ),
                         ),
                       ),
-                    ),
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: AppColors.graphite,
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: AppColors.line),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 14),
-                        child: Row(
-                          children: [
-                            Container(
-                              width: 4,
-                              height: 28,
-                              decoration: BoxDecoration(
-                                color: AppColors.orange,
-                                borderRadius: BorderRadius.circular(2),
-                              ),
-                            ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Text(
-                                category,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w700,
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: AppColors.graphite,
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: AppColors.line),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  categoryLabel(category),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                  ),
                                 ),
                               ),
-                            ),
-                            const Icon(
-                              Icons.chevron_right_rounded,
-                              color: AppColors.smoke,
-                            ),
-                          ],
+                              const Icon(
+                                Icons.chevron_right_rounded,
+                                color: AppColors.smoke,
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),

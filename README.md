@@ -30,11 +30,76 @@
 
 ## Запуск
 
+### Android TV / Google TV
+
+Приложение автоматически включает TV-интерфейс на телевизорах: боковое меню,
+крупные карточки, безопасные отступы и оранжевая рамка фокуса. APK появляется
+в домашнем экране Android TV. Сенсорный экран не требуется.
+
+| Кнопка | Действие |
+| --- | --- |
+| Стрелки | Перемещение между меню, карточками и кнопками; прокрутка к выбранному элементу |
+| OK / Enter | Открытие карточки или выбранной кнопки; ввод поискового запроса |
+| Назад | Из видео — к описанию, затем в каталог с сохранением фокуса; из раздела — в боковое меню, затем на главную |
+| OK в области видео | Пауза / продолжение |
+| ← / → в области видео | Перемотка на 10 секунд |
+| ↑ / ↓ в области видео | Показ панели с фокусом на паузе; ← / → выбирают кнопку, OK нажимает её |
+| ↑ / ↓ на панели плеера | Скрытие панели и возврат к управлению самим видео |
+| Play / Pause, Rewind / Fast Forward | Управление воспроизведением аппаратными кнопками пульта |
+| ↑ / ↓ в области Shorts | Предыдущий / следующий ролик |
+| ← / → в просмотре фото | Предыдущее / следующее фото |
+
+На последнем пункте «Назад» с главной страницы возвращает в системный экран.
+Для поиска нажмите OK на строке поиска, введите текст системной клавиатурой
+и подтвердите ввод. Для качества во время видео нажмите ↑, →, →, OK;
+выберите разрешение стрелками и подтвердите OK. Скорость находится следующей
+кнопкой справа. Панель остаётся видимой, пока на ней фокус.
+
+На TV ролик сразу открывается на весь экран, включая этап загрузки. Смена
+качества сохраняет позицию и состояние паузы. При удержании стрелки перемотки
+плеер объединяет быстрые нажатия перед отправкой команды нативному декодеру.
+
+Принудительное включение TV-режима для разработки:
+
+```sh
+tool/tv_local.sh desktop          # macOS + клавиатура как пульт
+tool/tv_local.sh phone            # телефон в TV-раскладке
+tool/tv_local.sh run-tv           # Android TV emulator
+# или вручную:
+flutter run --dart-define=TV_MODE=true -d <device-id>
+```
+
+Компактный APK для телевизора с `armeabi-v7a` (в том числе проверяемой BRAVIA):
+
+```sh
+flutter build apk --release --target-platform android-arm
+adb -s <device-ip:port> install -r build/app/outputs/flutter-apk/app-release.apk
+```
+
+Для телевизоров с другой архитектурой используйте обычную универсальную сборку
+ниже. TV-режим определяется типом устройства, а не размером экрана телефона.
+
+### Телефон
+
 ```powershell
 flutter pub get
 flutter devices
 flutter run -d <device-id>
 ```
+
+Телефонный сценарий на эмуляторе: нижняя навигация, видео и полноэкранный
+режим, категория с несколькими тегами, поиск, Shorts, «Моё», настройки
+(при масштабе шрифта 1,0 и 1,3), а также проверка нативного канала Android
+Picture-in-Picture. Используется profile-сборка: она меньше отладочной
+и помещается на эмулятор с небольшим свободным местом.
+
+```sh
+flutter drive --profile --no-dds -d emulator-5554 --driver=test_driver/integration_test.dart --target=integration_test/phone_flows_test.dart
+```
+
+Запускайте интеграционные тесты только на эмуляторе. На реальном устройстве
+`flutter test/drive` удаляет установленное приложение вместе с данными,
+если подпись сборки отличается.
 
 ## Сборка и установка APK
 
@@ -47,24 +112,79 @@ APK создаётся в `build/app/outputs/flutter-apk/app-release.apk`. Те�
 
 ## Проверки
 
-Статический анализ и локальные unit/widget-тесты:
+### Быстрая лестница для TV
 
-```powershell
+```sh
+# 1) Анализ + widget-регрессии пульта (без устройства, ~5 с)
+tool/tv_local.sh test
+
+# 2) Визуально на macOS: клавиатура = пульт (←↑↓→, Enter, Esc)
+tool/tv_local.sh desktop
+
+# 3) На телефоне в TV-раскладке (удобно проверить фокус без телевизора)
+tool/tv_local.sh phone
+
+# 4) Android TV emulator + запуск приложения
+tool/tv_local.sh run-tv
+
+# 5) Profile drive с настоящим HLS-декодером
+tool/tv_local.sh drive
+```
+
+Клавиатура в режиме `TV_MODE`:
+
+| Клавиша | Пульт |
+| --- | --- |
+| ← ↑ ↓ → | D-pad |
+| Enter / Return | OK |
+| Esc | Back |
+
+Статический анализ и полный набор unit/widget-тестов:
+
+```sh
 flutter analyze
 flutter test
 ```
 
-Проверка живого каталога и парсеров:
+Только TV-регрессии:
+
+```sh
+flutter test test/tv/ test/player/player_utils_and_seek_test.dart
+```
+
+Тесты используют синтетический каталог и подмену платформы видео; они проверяют
+логику пульта и не подтверждают сетевую доступность или декодирование на устройстве.
+
+Проверка TV-плеера, фильтров каталога и превью карточек с настоящим Android-декодером и нейтральными роликами Apple/Flutter:
+
+```sh
+tool/tv_local.sh drive
+# или вручную:
+flutter drive --profile -d <device-id> --driver=test_driver/integration_test.dart --target=integration_test/tv_player_remote_test.dart
+```
+
+Этот сценарий проверяет загрузку без промежуточной страницы описания, фокус,
+паузу, серию перемоток, продолжение воспроизведения, сохранение позиции при
+смене качества, фильтры каталога, пакетный ввод тегов и тихие превью при фокусе.
+Каталог и локальное хранилище в этом тесте подменены. Замер времени кадров
+интерфейса TV вынесен в `integration_test/tv_performance_test.dart`. После
+проверки установите обычную release-сборку для дальнейшего использования.
+
+Проверка живого каталога, парсеров и реального ExoPlayer на телефоне:
 
 ```powershell
 dart run tool/network_smoke.dart
-flutter drive --profile -d <device-id> --driver=test_driver/integration_test.dart --target=integration_test/live_viewer_test.dart
+flutter drive --profile --no-dds -d <device-id> --driver=test_driver/integration_test.dart --target=integration_test/phone_live_e2e_test.dart
 ```
 
-Проверка нативного Picture-in-Picture на Android:
+Полный обход всех маршрутов клиента на живом сайте: каталог и все сортировки,
+категории, поиск, теги, страница видео, Shorts, авторы, альбомы. Заодно
+проверяются миниатюры, превью и HLS вплоть до сегмента. Запросы идут
+последовательно, около 60 штук. Страницы, которые не удалось разобрать,
+сохраняются в `build/live-dumps`:
 
-```powershell
-flutter drive --profile -d <device-id> --driver=test_driver/integration_test.dart --target=integration_test/picture_in_picture_test.dart
+```sh
+flutter test test_live/site_routes_test.dart
 ```
 
 Живые проверки зависят от доступности сайта, региона и текущей разметки страниц. Они не заменяют локальные тесты и могут завершиться ошибкой при временной блокировке запросов.
@@ -92,8 +212,9 @@ adb logcat -d -s PRNHubNet:I '*:S'
 - `lib/src/ui/widgets/native_video_player.dart` — состояние и жизненный цикл плеера;
 - `lib/src/ui/widgets/native_video_player_controls.dart` — элементы управления плеером;
 - `android/app/src/main/kotlin/app/prnhub/prn_hub/MainActivity.kt` — Picture-in-Picture, удержание экрана, частота дисплея и Android-логи;
-- `test/` — unit/widget-тесты, `integration_test/` — проверки на реальном Android-окружении;
+- `test/` — структурированные unit/widget-тесты (`support/`, `data/`, `player/`, `ui/`, `tv/`), `integration_test/` — проверки на реальном Android-окружении (`phone_flows_test.dart`, `phone_live_e2e_test.dart`, `tv_player_remote_test.dart`, `tv_performance_test.dart`);
 - `tool/network_smoke.dart` — быстрая проверка живых каталогов, рейтингов, пагинации и качеств потока.
+- `test_live/site_routes_test.dart` — полный живой обход всех маршрутов клиента и медиа-ссылок (запускается вручную).
 
 ## Ограничения
 
